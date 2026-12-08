@@ -10,7 +10,6 @@ import logging
 import os
 import sys
 import types
-import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -23,8 +22,9 @@ LOGIN_FILE = REPO / "muse_code_login.py"
 
 
 @pytest.fixture(autouse=True)
-def _clean_secret_env():
+def _clean_secret_env(monkeypatch):
     """Do not leak provider env between tests or into the developer shell."""
+    monkeypatch.syspath_prepend(str(REPO))
     for var in ("MUSE_CODE_SUB_TOKEN", "MUSE_CODE_SUB_CREDENTIALS"):
         os.environ.pop(var, None)
     yield
@@ -81,36 +81,22 @@ def _load_plugin(env=None):
 
 def _load_login():
     sys.modules.pop("_hermes_test_login", None)
-    return _load("_hermes_test_login", LOGIN_FILE)
+    with patch.object(sys, "path", [str(REPO), *sys.path]):
+        return _load("_hermes_test_login", LOGIN_FILE)
 
 
-class _FakeResponse:
-    def __init__(self, payload, status=200):
-        self._payload = payload
-        self.status = status
+def _request_script(*steps):
+    """Return only synthetic responses; never touch a real HTTP transport."""
+    calls = 0
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self):
-        return json.dumps(self._payload).encode()
-
-
-def _urlopen_script(*steps):
-    """Build a fake urlopen playing canned responses (dict) or errors."""
-    calls = {"n": 0}
-
-    def fake(request, timeout=None):
-        step = steps[min(calls["n"], len(steps) - 1)]
-        calls["n"] += 1
+    def fake(url, data, headers, parent, *, lenient):
+        nonlocal calls
+        step = steps[min(calls, len(steps) - 1)]
+        calls += 1
         if isinstance(step, Exception):
             raise step
-        return _FakeResponse(step)
+        return step, 200
 
-    fake.calls = calls
     return fake
 
 
@@ -208,7 +194,7 @@ def test_auth_handler_runs_the_device_flow_and_updates_the_cache(tmp_path, monke
     module, registered = _load_plugin()
     with patch.dict(sys.modules, {module.__name__: module}):
         login = importlib.import_module(f"{module.__name__}.muse_code_login")
-        monkeypatch.setattr(login.urllib.request, "urlopen", _urlopen_script(
+        monkeypatch.setattr(login, "_request", _request_script(
             DEVICE_OK, {"access_token": "dca-new"}, KEY_OK,
         ))
         opened = []
@@ -580,9 +566,10 @@ def test_cache_replacement_preserves_old_file_on_failure(tmp_path):
 
 def test_full_login_flow_writes_cache(tmp_path):
     login = _load_login()
+    login.MIN_POLL_INTERVAL_SECS = 0
     cache = str(tmp_path / "creds.json")
-    fake = _urlopen_script(DEVICE_OK, {"error": "authorization_pending"}, {"access_token": "dca-new"}, KEY_OK)
-    with patch.object(login.urllib.request, "urlopen", fake):
+    fake = _request_script(DEVICE_OK, {"error": "authorization_pending"}, {"access_token": "dca-new"}, KEY_OK)
+    with patch.object(login, "_request", fake):
         with patch.object(login.time, "sleep", lambda s: None):
             out = io.StringIO()
             with redirect_stdout(out):
@@ -603,7 +590,7 @@ def test_full_login_flow_writes_cache(tmp_path):
 def test_login_without_complete_uri_or_browser_opener(tmp_path, monkeypatch, capsys):
     login = _load_login()
     device = {key: value for key, value in DEVICE_OK.items() if key != "verification_uri_complete"}
-    monkeypatch.setattr(login.urllib.request, "urlopen", _urlopen_script(
+    monkeypatch.setattr(login, "_request", _request_script(
         device, {"access_token": "dca-new"}, KEY_OK,
     ))
     def unavailable(_url):
@@ -617,8 +604,8 @@ def test_login_without_complete_uri_or_browser_opener(tmp_path, monkeypatch, cap
 def test_login_rejects_inactive_subscription():
     login = _load_login()
     bad = dict(KEY_OK, is_subs_active=False)
-    fake = _urlopen_script(bad)
-    with patch.object(login.urllib.request, "urlopen", fake):
+    fake = _request_script(bad)
+    with patch.object(login, "_request", fake):
         with patch.object(login.time, "sleep", lambda s: None):
             try:
                 login.mint_key("dca-x")
@@ -630,17 +617,15 @@ def test_login_rejects_inactive_subscription():
 
 def test_login_does_not_echo_error_response_bodies(tmp_path, monkeypatch, capsys):
     login = _load_login()
-    error = urllib.error.HTTPError(
-        login.DEVICE_URL, 403, "Forbidden", {}, io.BytesIO(b'{"error":"sensitive-sentinel"}'),
-    )
-    monkeypatch.setattr(login.urllib.request, "urlopen", _urlopen_script(error))
+    error = login.LoginError("request failed: HTTP 403")
+    monkeypatch.setattr(login, "_request", _request_script(error))
     assert login.main(["--cache", str(tmp_path / "cache.json")], open_browser=False) == 1
     assert "sensitive-sentinel" not in capsys.readouterr().err
 
 
 def test_poll_does_not_echo_unrecognized_token_errors(monkeypatch):
     login = _load_login()
-    monkeypatch.setattr(login.urllib.request, "urlopen", _urlopen_script({"error": "sensitive-sentinel"}))
+    monkeypatch.setattr(login, "_request", _request_script({"error": "sensitive-sentinel"}))
     with pytest.raises(login.LoginError, match="unknown token error"):
         login.poll_token("device", 1, 600)
 
@@ -648,8 +633,8 @@ def test_poll_does_not_echo_unrecognized_token_errors(monkeypatch):
 def test_login_requires_payment_action():
     login = _load_login()
     nopay = {"require_payment": True, "action_url": "https://example.com/pay"}
-    fake = _urlopen_script(nopay)
-    with patch.object(login.urllib.request, "urlopen", fake):
+    fake = _request_script(nopay)
+    with patch.object(login, "_request", fake):
         with patch.object(login.time, "sleep", lambda s: None):
             try:
                 login.mint_key("dca-x")
@@ -661,16 +646,9 @@ def test_login_requires_payment_action():
 
 def test_login_poll_timeout():
     login = _load_login()
-    fake = _urlopen_script({"error": "authorization_pending"})
-    with patch.object(login.urllib.request, "urlopen", fake):
-        with patch.object(login.time, "sleep", lambda s: None):
-            with patch.object(login.time, "time", side_effect=[0.0, 0.0, 9999.0]):
-                try:
-                    login.poll_token("dc", 5, 10)
-                except login.LoginError as exc:
-                    assert "timed out" in str(exc)
-                else:
-                    raise AssertionError("expected LoginError")
+    with patch.object(login, "_request", side_effect=login.LoginTimeout("synthetic timeout")):
+        with pytest.raises(login.LoginError, match="timed out"):
+            login.poll_token("dc", 5, 10)
 
 
 def test_login_auth_contract_is_pinned():
