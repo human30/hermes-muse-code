@@ -329,6 +329,23 @@ def _post(url, payload, headers=None):
     return urllib.request.urlopen(request, timeout=10)
 
 
+def test_first_request_validates_flat_and_nested_tool_name_lengths():
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"ok": True}))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with _post(running.base_url + "/responses", {"tools": [tool("x" * 64)]}) as response:
+            assert response.status == 200
+        for name in (tool("x" * 65), {"type": "function", "function": {"name": "x" * 65}}):
+            with pytest.raises(urllib.error.HTTPError) as error:
+                _post(running.base_url + "/responses", {"tools": [name]})
+            assert error.value.code == 400
+            error.value.close()
+        assert len(upstream.requests) == 1
+    finally:
+        running.close()
+        upstream.close()
+
+
 def test_first_sse_event_arrives_before_upstream_finishes():
     sentinel = 'data: {"delta":"한"}\n\n'.encode()
     release = threading.Event()

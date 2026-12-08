@@ -473,6 +473,21 @@ def _log(config: _AdapterConfig, message: str) -> None:
         pass
 
 
+def _tool_names_within_wire_limit(body: Mapping[str, Any]) -> bool:
+    """Check declared function names without renaming or altering retries."""
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return True
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        definition = tool.get("function")
+        name = definition.get("name") if isinstance(definition, dict) else tool.get("name")
+        if isinstance(name, str) and len(name) > 64:
+            return False
+    return True
+
+
 def _responses_terminal_frame(lines: list[str]) -> bool:
     data = [line[5:].lstrip().rstrip("\r") for line in lines if line.startswith("data:")]
     if not data:
@@ -648,6 +663,15 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 notes.append("body not JSON; relayed as-is")
             else:
                 if _is_record(parsed):
+                    if not _tool_names_within_wire_limit(parsed):
+                        payload = b'{"error":{"type":"invalid_request_error","message":"Function tool names must be at most 64 characters."}}'
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self._headers_sent = True
+                        self.wfile.write(payload)
+                        return
                     parsed_body = parsed
                     adapted = transform_request_body(
                         parsed, prompt_cache_retention=config.prompt_cache_retention

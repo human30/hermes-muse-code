@@ -77,6 +77,15 @@ rate-limited and the plugin never re-mints on its own.
 - Python 3.11 or newer for the stdlib-only one-time login script.
 - An active Muse Code subscription on the Meta account used at login.
 
+## Final review status
+
+This is a review archive, not a deployment recommendation. No production install, live login,
+or inference was performed as part of the final review. Device-cache validation, bounded proxy
+transport, premature SSE termination, cancellation, and ordinary request tool-name validation
+are covered by local tests. The picker workaround is configuration-only; its native auth gate
+and grouping issue remain open in Hermes core. The existing client-attestation refusal policy,
+its retry-specific cache fallback, and retry-generated aliases are unchanged.
+
 ## Configuration
 
 | Variable | Purpose | Default |
