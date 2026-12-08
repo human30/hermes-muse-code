@@ -329,6 +329,39 @@ def test_routed_profiles_never_read_launch_credentials(tmp_path, monkeypatch):
         assert profile.resolve_api_key_secret()[0] == ""
 
 
+def test_shared_root_cache_requires_profile_opt_in(tmp_path, monkeypatch):
+    root, secondary = tmp_path / "root", tmp_path / "root" / "profiles" / "secondary"
+    secondary.mkdir(parents=True)
+    root_cache = root / "muse-code-sub.json"
+    root_cache.write_text(json.dumps({"apiKey": "synthetic-shared-dev-key"}))
+    root_cache.chmod(0o600)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    _, registered = _load_plugin()
+    profile = registered["muse-code"]
+    constants = types.ModuleType("hermes_constants")
+    constants.get_hermes_home = lambda: secondary
+    constants.get_hermes_home_override = lambda: str(secondary)
+    constants.get_default_hermes_root = lambda *, home: root if home == secondary else pytest.fail("unbound root lookup")
+    settings = {}
+    config = types.ModuleType("hermes_cli.config")
+    config.load_config = lambda: {"providers": {"muse-code": settings}}
+    scope = types.ModuleType("agent.secret_scope")
+    scope.current_secret_scope = lambda: {"MUSE_CODE_SUB_TOKEN": "synthetic-local"} if settings else {}
+    scope.current_secret_scope_home = lambda: str(secondary)
+    scope.serves_routed_profile = lambda: True
+    with patch.dict(sys.modules, {"hermes_constants": constants, "hermes_cli.config": config, "agent.secret_scope": scope}):
+        before = dict(os.environ)
+        assert profile.resolve_api_key_secret() == ("", "muse-code-sub")
+        settings["shared_credential_cache"] = "root-device-cache"
+        assert profile.resolve_api_key_secret() == ("synthetic-shared-dev-key", "muse-code-root-device-cache")
+        root_cache.chmod(0o644)
+        assert profile.resolve_api_key_secret() == ("", "muse-code-root-device-cache")
+        root_cache.rename(root / "synthetic-other.json")
+        root_cache.symlink_to(root / "synthetic-other.json")
+        assert profile.resolve_api_key_secret()[0] == ""
+        assert os.environ == before
+
+
 def test_bare_import_does_not_export_the_key(tmp_path, monkeypatch):
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"apiKey": "LLM|bare"}))

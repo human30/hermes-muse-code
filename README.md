@@ -84,6 +84,12 @@ rate-limited and the plugin never re-mints on its own.
 | `MUSE_CODE_SUB_CREDENTIALS` | Overrides the cache path. A routed profile can use only its own scoped setting, and the target must stay inside its profile home. | `<active Hermes home>/muse-code-sub.json` |
 | `MUSE_CODE_ADAPTER` | `off` keeps the proxy but disables the reshaping and normalization. | unset |
 
+To deliberately share a single device login, set `providers.muse-code.shared_credential_cache`
+to `root-device-cache` in each authorized profile. This replaces local credential lookup with
+the fixed root `muse-code-sub.json` only; arbitrary paths, symlinks, hard links, and files with
+group/other permissions are not accepted. Without this setting the profile-local policy is
+unchanged. Renew a shared login in the root profile only; never mount the credential into a tool sandbox.
+
 Select the `muse-code` provider in `hermes model` or via `--provider muse-code`. The
 inference uses the loopback adapter's `/v1` origin (`http://127.0.0.1:<port>/v1`), started on demand,
 forwarding to `https://api.meta.ai/v1`; there is no endpoint override (`META_BASE_URL` is

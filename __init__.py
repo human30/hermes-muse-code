@@ -27,6 +27,7 @@ collection, linters) the module stays importable and registers nothing.
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 
 from .cache_path import resolve_cache_path
@@ -89,8 +90,34 @@ def default_credentials_path(explicit=None) -> str | None:
     return resolve_cache_path(home, override, confined=routed)
 
 
+def _cache_key(blob) -> str:
+    key = blob.get("apiKey", "") if isinstance(blob, dict) else ""
+    return key.strip() if isinstance(key, str) else ""
+
+
+def _shared_cache_selected() -> bool:
+    try:
+        from hermes_cli.config import load_config
+    except ImportError:
+        return False
+    settings = (load_config().get("providers") or {}).get("muse-code") or {}
+    return isinstance(settings, dict) and settings.get("shared_credential_cache") == "root-device-cache"
+
+
+def _read_root_device_cache(home: Path) -> str:
+    from hermes_constants import get_default_hermes_root
+
+    path = get_default_hermes_root(home=home) / CREDENTIALS_FILENAME
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            return ""
+        return _cache_key(json.load(fh))
+
+
 def read_cached_key() -> str:
-    """Return the profile-owned cache key without publishing it to the environment."""
+    """Read the profile-local cache without publishing its key to the environment."""
     try:
         path = default_credentials_path()
         if path is None:
@@ -101,8 +128,7 @@ def read_cached_key() -> str:
             blob = json.load(fh)
     except (OSError, ValueError, RuntimeError):
         return ""
-    key = blob.get("apiKey", "") if isinstance(blob, dict) else ""
-    return key.strip() if isinstance(key, str) else ""
+    return _cache_key(blob)
 
 
 def _explicit_env_key() -> str:
@@ -242,6 +268,14 @@ if _HERMES_AVAILABLE:
 
         def resolve_api_key_secret(self) -> tuple[str, str]:
             """Own even a miss; None would fall back to Hermes' shared credential pool."""
+            home, _, _ = _credential_scope()
+            if home is None:
+                return "", "muse-code-sub"
+            try:
+                if _shared_cache_selected():
+                    return _read_root_device_cache(home), "muse-code-root-device-cache"
+            except (OSError, ValueError, RuntimeError, ImportError):
+                return "", "muse-code-root-device-cache"
             explicit = _explicit_env_key()
             if explicit:
                 return explicit, ENV_VAR
