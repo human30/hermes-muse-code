@@ -64,7 +64,9 @@ def _credential_scope():
     home = get_hermes_home()
     try:
         from agent.secret_scope import (
-            current_secret_scope, current_secret_scope_home, serves_routed_profile,
+            current_secret_scope,
+            current_secret_scope_home,
+            serves_routed_profile,
         )
     except ImportError:
         return home, {} if override else os.environ, bool(override)

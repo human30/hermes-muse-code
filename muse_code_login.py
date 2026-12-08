@@ -243,7 +243,7 @@ def main(argv=None, *, open_browser=True):
     parser.add_argument("--cache", default=None, help="credential cache path")
     args = parser.parse_args(argv)
     if __package__:
-        from . import default_credentials_path, _credential_scope
+        from . import _credential_scope, default_credentials_path
 
         cache = default_credentials_path(args.cache)
         home, _, routed = _credential_scope()

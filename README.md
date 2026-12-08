@@ -18,7 +18,7 @@ subscription requests from clients other than Muse Code.
 ## Install
 
 ```powershell
-hermes plugins install TheStreamCode/hermes-muse-code --enable
+hermes plugins install https://github.com/human30/hermes-muse-code.git --ref <reviewed-full-commit-sha> --no-enable
 ```
 
 Hermes loads the provider from `$HERMES_HOME/plugins/muse-code-subscription`; restart long-lived

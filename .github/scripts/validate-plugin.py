@@ -47,7 +47,7 @@ _CONFIG_TYPES = {
 }
 # Top-level modules provided by the Hermes runtime at load time (not pip
 # dependencies), plus everything in the stdlib.
-_RUNTIME_PROVIDED = {"agent", "providers"}
+_RUNTIME_PROVIDED = {"agent", "hermes_cli", "hermes_constants", "providers"}
 
 _failures: list[str] = []
 _warnings: list[str] = []
@@ -133,6 +133,7 @@ def _check_manifest(manifest: dict) -> None:
 
 def _check_stdlib_only(plugin_dir: Path) -> None:
     stdlib = set(sys.stdlib_module_names)
+    local_modules = {path.stem for path in plugin_dir.glob("*.py")}
     problems = []
     for path in sorted(plugin_dir.glob("*.py")):
         if path.name == "validate-plugin.py":
@@ -152,7 +153,7 @@ def _check_stdlib_only(plugin_dir: Path) -> None:
             else:
                 continue
             for mod in mods:
-                if mod not in stdlib and mod not in _RUNTIME_PROVIDED:
+                if mod not in stdlib | local_modules | _RUNTIME_PROVIDED:
                     problems.append(f"{path.name}: third-party import {mod!r}")
     check(
         "stdlib-only",

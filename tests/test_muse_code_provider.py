@@ -8,7 +8,6 @@ import io
 import json
 import logging
 import os
-import re
 import sys
 import types
 import urllib.error
@@ -338,7 +337,8 @@ def test_bare_import_does_not_export_the_key(tmp_path, monkeypatch):
         "_hermes_test_muse_code_bare_env", PLUGIN_FILE
     )
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with patch.dict(sys.modules, {spec.name: module}):
+        spec.loader.exec_module(module)
     assert module._HERMES_AVAILABLE is False
     assert "MUSE_CODE_SUB_TOKEN" not in os.environ
 
