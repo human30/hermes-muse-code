@@ -279,6 +279,9 @@ if _HERMES_AVAILABLE:
                 if not any(m.startswith(p) for p in self._NON_CHAT_PREFIXES)
             ]
 
+        def supported_reasoning_efforts(self, model):
+            return _EMBER_11_EFFORTS if model == _EMBER_11 else _META_WIRE_EFFORTS
+
         def build_api_kwargs_extras(
             self,
             *,
@@ -289,7 +292,7 @@ if _HERMES_AVAILABLE:
             rc = reasoning_config or {}
             effort = str(rc.get("effort") or "").strip().lower()
             ember_11 = context.get("model") == _EMBER_11
-            supported = _EMBER_11_EFFORTS if ember_11 else _META_WIRE_EFFORTS
+            supported = self.supported_reasoning_efforts(context.get("model"))
             if rc.get("enabled") is False or effort == "none":
                 mapped = "minimal"
             else:
