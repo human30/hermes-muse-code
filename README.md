@@ -18,7 +18,8 @@ subscription requests from clients other than Muse Code.
 ## Install
 
 ```powershell
-hermes plugins install TheStreamCode/hermes-muse-code --enable
+hermes plugins install https://github.com/human30/hermes-muse-code.git --ref <reviewed-full-commit-sha> --no-enable
+hermes plugins enable muse-code-subscription
 ```
 
 Hermes loads the provider from `$HERMES_HOME/plugins/muse-code-subscription`; restart long-lived
@@ -66,26 +67,81 @@ rate-limited and the plugin never re-mints on its own.
   example a worker without a readable login cache). Hermes merges it with the live results and
   deduplicates, so the same ids appear either way. `muse-wonder-full-1.0` (Power/Maximum tier) is
   deliberately absent, so the fallback never advertises a model most subscriptions cannot use.
-- Exports the cached key as `MUSE_CODE_SUB_TOKEN`, refreshed on cache changes; an explicit value
-  always wins.
+- Resolves the key from the active profile's auth scope or cache on demand. It never exports
+  cached credentials into the shared process environment or reads an inherited credential pool.
 - Runs stdlib-only: no runtime dependencies beyond the Hermes host.
 
 ## Requirements
 
-- Hermes Agent `>= 0.23.0` with model-provider plugin discovery.
+- Hermes Agent `>= 0.23.6` with model-provider discovery and child secret filtering.
 - Python 3.11 or newer for the stdlib-only one-time login script.
 - An active Muse Code subscription on the Meta account used at login.
+
+## Final review status
+
+This is a review archive, not a deployment recommendation. No production install, live login,
+or inference was performed as part of the final review. Device-cache validation, bounded proxy
+transport, premature SSE termination, cancellation, and ordinary request tool-name normalization
+are covered by local tests. The picker workaround is configuration-only; its native auth gate
+and grouping issue remain open in Hermes core. The existing client-attestation refusal policy,
+its retry-specific cache fallback, and retry-generated aliases are unchanged.
 
 ## Configuration
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `MUSE_CODE_SUB_TOKEN` | Explicit subscription key. Wins over the cache; set it to pin a key manually. | from the login cache |
-| `MUSE_CODE_SUB_CREDENTIALS` | Overrides the path of the credential cache. | `$HERMES_HOME/muse-code-sub.json` |
+| `MUSE_CODE_SUB_TOKEN` | Explicit subscription key in the profile's auth scope. In standalone mode an explicit process value is also supported if no scope is bound. | unset |
+| `MUSE_CODE_SUB_CREDENTIALS` | Overrides the cache path. A routed profile can use only its own scoped setting, and the target must stay inside its profile home. | `<active Hermes home>/muse-code-sub.json` |
 | `MUSE_CODE_ADAPTER` | `off` keeps the proxy but disables the reshaping and normalization. | unset |
 
+To deliberately share a single device login, set `providers.muse-code.shared_credential_cache`
+to `root-device-cache` in each authorized profile. This replaces local credential lookup with
+the fixed root `muse-code-sub.json` only; arbitrary paths, symlinks, hard links, and files with
+group/other permissions are not accepted. Without this setting the profile-local policy is
+unchanged. Renew a shared login in the root profile only; never mount the credential into a tool sandbox.
+When shared mode is enabled, renewal always writes the fixed root cache. A conflicting
+`MUSE_CODE_SUB_CREDENTIALS` override is rejected before authentication starts.
+
+Device login honors `HTTP_PROXY` / `HTTPS_PROXY` and `NO_PROXY` (including lowercase forms).
+Use an `http://` proxy endpoint for CONNECT: the HTTPS request inside the tunnel still uses
+normal TLS verification. A TLS-encrypted proxy endpoint itself (`https://` proxy URL) is not supported.
+
+### Model picker compatibility
+
+Some Hermes versions recognize the plugin during inference setup but omit its native picker row
+when the device cache is the only auth source. Settings-only providers without a URL or key may
+then be grouped together. If the other provider does not declare the same API mode, an explicit
+mode and model list can display a separate **configuration** row:
+
+```yaml
+providers:
+  muse-code:
+    api_mode: codex_responses
+    models:
+      - muse-ember-1.1
+```
+
+This is not a native authenticated row and does not prove that the subscription can be used for
+inference. It does not resolve grouping with another keyless entry sharing the same API mode,
+nor change the credential policy. The [Hermes core issue draft](docs/hermes-picker-issue-draft.md)
+describes both current limitations; the characterization tests deliberately pin them.
+
+`providers.muse-code.prompt_cache_retention` can optionally be `in_memory` or `24h`.
+The loopback adapter does not choose a policy when unset, and a per-request value overrides the profile setting.
+An ordinary client retry (tested with a synthetic HTTP 429) preserves the prepared retention and
+`store` fields. The adapter does not initiate additional transient retries.
+
+For normal Responses requests, oversized flat MCP function names are mapped to deterministic
+identifiers of at most 64 characters and restored in the response. The mapping is request-local
+and consistent across declarations, call history, streaming events, and final calls. This does
+not expand the separate handling of provider access refusals.
+
+For Ember 1.1 on Hermes versions whose Responses transport defaults to `medium`, select
+`max` explicitly if you want Meta's published default. The plugin declares the supported
+efforts, but that transport chooses its own default before the request is sent.
+
 Select the `muse-code` provider in `hermes model` or via `--provider muse-code`. The
-provider base URL is the loopback adapter's `/v1` origin (`http://127.0.0.1:<port>/v1`),
+inference uses the loopback adapter's `/v1` origin (`http://127.0.0.1:<port>/v1`), started on demand,
 forwarding to `https://api.meta.ai/v1`; there is no endpoint override (`META_BASE_URL` is
 ignored). If no loopback port binds, the provider falls back to `https://api.meta.ai/v1`
 directly and logs a warning.
@@ -117,7 +173,8 @@ extends that consent to those calls too. Pick the plain id when you want the sta
 ### The provider shows as unconfigured
 
 No completed login was found: run `hermes auth add muse-code`. A missing or empty cache means no
-login completed yet under the same `HERMES_HOME` as the Hermes process.
+login completed yet under the active profile's Hermes home. A symlink pointing into another
+profile (including the gateway launch profile) is deliberately not accepted by routed profiles.
 
 If `hermes auth status muse-code` reports a login but chat says "No usable credentials found for
 provider 'muse-code'", the running Hermes has a plugin older than 0.6.4, which only exported the key

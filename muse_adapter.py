@@ -24,9 +24,13 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import hashlib
+import http.client
 import http.server
 import json
 import os
+import select
+import socket
 import sys
 import threading
 import urllib.error
@@ -36,7 +40,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 
 # Version of the wire rules below; bump with ADAPTER_CONTRACT.md.
-ADAPTER_VERSION = 3
+ADAPTER_VERSION = 4
 
 # Default upstream origin; tests override it with a local fake.
 DEFAULT_UPSTREAM = "https://api.meta.ai"
@@ -100,6 +104,7 @@ PASSTHROUGH_ENV_VAR = "MUSE_CODE_ADAPTER"
 
 # Requests larger than this are refused (images, huge prompts).
 MAX_BODY_BYTES = 32 * 1024 * 1024
+MAX_FUNCTION_NAME = 64
 
 # Ports tried in order, so a persisted base URL stays stable across restarts.
 DEFAULT_PORTS = (43219, 43220, 43221, 43222)
@@ -211,12 +216,34 @@ class AdaptedRequest:
     notes: tuple[str, ...]
 
 
-def transform_request_body(body: _JsonRecord, plan: AliasPlan | None = None) -> AdaptedRequest:
+def normalize_prompt_cache_retention(value: object) -> str | None:
+    """Validate an explicit profile ``prompt_cache_retention`` fallback.
+
+    ``None`` means no fallback is configured (the default; nothing is ever
+    injected). Anything else must be a non-empty string chosen by the profile.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ("in_memory", "24h"):
+        raise ValueError("prompt_cache_retention must be in_memory, 24h, or unset")
+    return value
+
+
+def transform_request_body(
+    body: _JsonRecord,
+    plan: AliasPlan | None = None,
+    prompt_cache_retention: str | None = None,
+) -> AdaptedRequest:
     """Apply the wire rules to one Responses/Chat request body.
 
     The input object is not mutated: a shallow copy is returned. Unknown fields
     are preserved untouched. Pass a plan from :func:`plan_tool_aliases` to reuse
     a mapping, for example the full-aliasing retry.
+
+    ``prompt_cache_retention`` is an explicit profile fallback: it is applied
+    only when the request does not carry the key at all (an explicit request
+    value, even ``null``, wins). ``store`` is never read or changed, and no
+    retention value is ever chosen by the adapter itself.
     """
     next_body: _JsonRecord = dict(body)
     notes: list[str] = []
@@ -255,6 +282,10 @@ def transform_request_body(body: _JsonRecord, plan: AliasPlan | None = None) -> 
     if "reasoning.encrypted_content" not in include:
         next_body["include"] = [*include, "reasoning.encrypted_content"]
         notes.append("include+reasoning.encrypted_content")
+
+    if prompt_cache_retention is not None and "prompt_cache_retention" not in next_body:
+        next_body["prompt_cache_retention"] = prompt_cache_retention
+        notes.append("prompt_cache_retention=profile fallback")
 
     return AdaptedRequest(body=next_body, plan=chosen, notes=tuple(notes))
 
@@ -417,6 +448,7 @@ class _AdapterConfig:
     upstream: str
     passthrough: bool
     log: Callable[[str], None] | None
+    prompt_cache_retention: str | None = None
     error_log: Callable[[str], None] | None = None
 
 
@@ -447,6 +479,98 @@ def _log(config: _AdapterConfig, message: str) -> None:
         config.log(message)
     except Exception:  # noqa: BLE001 - diagnostics must never break a request
         pass
+
+
+def _tool_names_within_wire_limit(body: Mapping[str, Any]) -> bool:
+    """Check declared function names without renaming or altering retries."""
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return True
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            continue
+        definition = tool.get("function")
+        name = definition.get("name") if isinstance(definition, dict) else tool.get("name")
+        if isinstance(name, str) and len(name) > MAX_FUNCTION_NAME:
+            return False
+    return True
+
+
+def _flat_responses_names(items: object, item_type: str) -> set[str]:
+    if not isinstance(items, list):
+        return set()
+    return {
+        item["name"] for item in items
+        if isinstance(item, dict) and item.get("type") == item_type
+        and isinstance(item.get("name"), str)
+    }
+
+
+def _responses_length_aliases(body: Mapping[str, Any], existing: AliasPlan) -> AliasPlan:
+    """Map oversized Responses names for protocol compatibility on the first send."""
+    names = _flat_responses_names(body.get("tools"), "function")
+    names |= _flat_responses_names(body.get("input"), "function_call")
+    reserved = names | set(existing.reverse) | set(COLLIDING_TOOL_NAMES)
+    aliases = dict(existing.aliases)
+    for name in sorted(names):
+        if len(name) <= MAX_FUNCTION_NAME:
+            continue
+        # ASCII only; a digest distinguishes names that have the same prefix.
+        stem = "".join(c if c.isascii() and (c.isalnum() or c in "_-") else "_" for c in name[:39])
+        fingerprint = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        base = f"mcp_{stem}_{fingerprint}"
+        alias = base
+        index = 2
+        while alias in reserved:
+            suffix = f"_{index}"
+            alias = base[:MAX_FUNCTION_NAME - len(suffix)] + suffix
+            index += 1
+        reserved.add(alias)
+        aliases[name] = alias
+    return AliasPlan(aliases=aliases, reverse={alias: name for name, alias in aliases.items()})
+
+
+def _prepare_normal_request(
+    body: _JsonRecord, *, responses: bool, prompt_cache_retention: str | None,
+) -> AdaptedRequest:
+    plan = plan_tool_aliases(body.get("tools"))
+    if responses:
+        plan = _responses_length_aliases(body, plan)
+    return transform_request_body(body, plan, prompt_cache_retention=prompt_cache_retention)
+
+
+def _responses_terminal_frame(lines: list[str]) -> bool:
+    data = [line[5:].lstrip().rstrip("\r") for line in lines if line.startswith("data:")]
+    if not data:
+        return False
+    try:
+        event = json.loads("\n".join(data))
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("type") in (
+        "response.completed", "response.incomplete", "response.failed", "error",
+    )
+
+
+def _watch_stream_disconnect(downstream, origin, done, cancelled):
+    """Wake a blocked buffered upstream read once the client has closed."""
+    while not done.is_set():
+        try:
+            readable, _, _ = select.select([downstream], [], [], 0.1)
+            if not readable:
+                continue
+            if downstream.recv(1, socket.MSG_PEEK):
+                done.wait(0.1)
+                continue
+        except (OSError, ValueError):
+            pass
+        if not done.is_set():
+            cancelled.set()
+            try:
+                origin.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return
 
 
 def _log_error(config: _AdapterConfig, message: str) -> None:
@@ -632,8 +756,23 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 notes.append("body not JSON; relayed as-is")
             else:
                 if _is_record(parsed):
-                    parsed_body = parsed
-                    adapted = transform_request_body(parsed)
+                    adapted = _prepare_normal_request(
+                        parsed, responses=pathname.endswith("/responses"),
+                        prompt_cache_retention=config.prompt_cache_retention,
+                    )
+                    if not _tool_names_within_wire_limit(adapted.body):
+                        payload = b'{"error":{"type":"invalid_request_error","message":"Function tool names must be at most 64 characters."}}'
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self._headers_sent = True
+                        self.wfile.write(payload)
+                        return
+                    # A newly accepted length-normalized request does not opt
+                    # into the separate legacy provider-refusal policy.
+                    if all(len(name) <= MAX_FUNCTION_NAME for name in adapted.plan.aliases):
+                        parsed_body = parsed
                     body = json.dumps(
                         adapted.body, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")
@@ -715,7 +854,10 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                     f"muse-code adapter: {method} {pathname} {status} | {', '.join(notes)}",
                 )
             if "text/event-stream" in content_type:
-                self._relay_event_stream(upstream, int(status), headers, reverse)
+                self._relay_event_stream(
+                    upstream, int(status), headers, reverse,
+                    require_terminal=200 <= int(status) < 300 and pathname.rstrip("/").endswith("/responses"),
+                )
             else:
                 self._relay_payload(
                     upstream, int(status), headers, reverse, content_type, refusal_probe
@@ -732,13 +874,44 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         status: int,
         headers: Any,
         reverse: Mapping[str, str],
+        *,
+        require_terminal: bool,
     ) -> None:
         self._send_upstream_headers(status, headers)
+        done = threading.Event()
+        cancelled = threading.Event()
+        worker = None
+        # urllib's HTTPResponse uses a buffered SocketIO; keep the socket itself
+        # so shutdown can interrupt read1(), including on TLS and chunked HTTP.
+        raw = getattr(getattr(upstream, "fp", None), "raw", None)
+        origin = getattr(raw, "_sock", None)
+        if isinstance(origin, socket.socket):
+            worker = threading.Thread(target=_watch_stream_disconnect,
+                                      args=(self.connection, origin, done, cancelled), daemon=True)
+            worker.start()
+        try:
+            self._copy_event_stream(upstream, reverse, require_terminal, cancelled)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # finally in the caller closes the upstream response
+        finally:
+            done.set()
+            if worker is not None:
+                worker.join(timeout=0.3)
+
+    def _copy_event_stream(self, upstream, reverse, require_terminal, cancelled):
         restorer = SseRestorer(reverse)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         buffer = ""
+        frame: list[str] = []
+        terminal = False
+        read1 = getattr(upstream, "read1", None)
         while True:
-            chunk = upstream.read(65536)
+            try:
+                chunk = read1(65536) if read1 else upstream.readline()
+            except (OSError, http.client.IncompleteRead):
+                if not require_terminal:
+                    raise
+                break
             if not chunk:
                 break
             buffer += decoder.decode(chunk)
@@ -747,11 +920,29 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 if index < 0:
                     break
                 line, buffer = buffer[:index], buffer[index + 1 :]
-                self.wfile.write((restorer.feed(line) + "\n").encode("utf-8"))
+                if not require_terminal:
+                    self.wfile.write((restorer.feed(line) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                elif not line.rstrip("\r"):
+                    terminal |= _responses_terminal_frame(frame)
+                    self.wfile.write(("\n".join((*frame, line)) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                    frame.clear()
+                else:
+                    frame.append(restorer.feed(line))
+        if cancelled.is_set():
+            return
+        if not require_terminal:
+            buffer += decoder.decode(b"", True)
+            if buffer:
+                self.wfile.write(restorer.feed(buffer).encode("utf-8"))
                 self.wfile.flush()
-        buffer += decoder.decode(b"", True)
-        if buffer:
-            self.wfile.write(restorer.feed(buffer).encode("utf-8"))
+        elif not terminal:
+            # Never relay an unfinished event ahead of the error: invalid JSON or a
+            # missing blank line could mask the failure in the consumer.
+            payload = {"type": "error", "code": "upstream_stream_truncated",
+                       "message": "Upstream Responses stream ended before a terminal event.", "param": None}
+            self.wfile.write(("event: error\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n").encode("utf-8"))
             self.wfile.flush()
 
     def _relay_payload(
@@ -810,10 +1001,10 @@ class _AdapterState:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.active = None
+        self.active = {}
 
 
-_STATE_ATTR = "_muse_code_adapter_state_v1"
+_STATE_ATTR = "_muse_code_adapter_state_v2"
 
 
 def _adapter_state() -> _AdapterState:
@@ -832,7 +1023,7 @@ class RunningAdapter:
         thread: threading.Thread,
         base_url: str,
         port: int,
-        key: tuple[str, tuple[int, ...], bool],
+        key: tuple[str, tuple[int, ...], bool, str | None],
     ) -> None:
         self._server = server
         self._thread = thread
@@ -878,8 +1069,8 @@ class RunningAdapter:
         self._thread.join(timeout=10.0)
         state = _adapter_state()
         with state.lock:
-            if state.active is self:
-                state.active = None
+            if state.active.get(self._key[-1]) is self:
+                state.active.pop(self._key[-1])
 
 
 def _resolve_passthrough(passthrough: bool | None) -> bool:
@@ -895,14 +1086,15 @@ def start_adapter(
     log: Callable[[str], None] | None = None,
     error_log: Callable[[str], None] | None = None,
     passthrough: bool | None = None,
+    prompt_cache_retention: str | None = None,
 ) -> RunningAdapter:
     """Start the loopback adapter, or return the one already running.
 
     The server binds ``127.0.0.1`` only, on the first free port of ``ports``
     (default 43219-43222) and then an ephemeral port. A second call with the same
     options returns the same running adapter, so repeated imports and plugin
-    registrations never start a duplicate server; a call with different options
-    stops the previous adapter and replaces it.
+    registrations never start a duplicate server. Different retention policies
+    have separate listeners; they never replace each other.
 
     ``log`` receives the per-request diagnostic line; ``error_log`` receives the
     same shape for refused requests and defaults to ``log``. Neither callback is
@@ -911,15 +1103,20 @@ def start_adapter(
 
     ``passthrough`` defaults to ``MUSE_CODE_ADAPTER=off``: the proxy stays in
     place, the wire rules are skipped.
+
+    ``prompt_cache_retention`` is an optional explicit profile fallback, added
+    to adapted requests that do not set the field themselves. It defaults to
+    ``None`` (nothing added); the adapter never picks a value such as ``24h``.
     """
+    resolved_retention = normalize_prompt_cache_retention(prompt_cache_retention)
     resolved_upstream = str(upstream or DEFAULT_UPSTREAM).rstrip("/") or DEFAULT_UPSTREAM
     resolved_ports = tuple(ports) if ports is not None else DEFAULT_PORTS
     resolved_passthrough = _resolve_passthrough(passthrough)
-    key = (resolved_upstream, resolved_ports, resolved_passthrough)
+    key = (resolved_upstream, resolved_ports, resolved_passthrough, resolved_retention)
 
     state = _adapter_state()
     with state.lock:
-        active = state.active
+        active = state.active.get(resolved_retention)
         if active is not None and not active.closed:
             if active._key == key:
                 return active
@@ -929,6 +1126,7 @@ def start_adapter(
             upstream=resolved_upstream,
             passthrough=resolved_passthrough,
             log=log,
+            prompt_cache_retention=resolved_retention,
             error_log=error_log if error_log is not None else log,
         )
         server: _AdapterServer | None = None
@@ -961,7 +1159,7 @@ def start_adapter(
             server.server_close()
             raise
         atexit.register(running.close)
-        state.active = running
+        state.active[resolved_retention] = running
         return running
 
 
@@ -969,8 +1167,8 @@ def stop_adapter() -> None:
     """Stop the process-wide adapter, if one is running."""
     state = _adapter_state()
     with state.lock:
-        active = state.active
-    if active is not None:
+        active_adapters = tuple(state.active.values())
+    for active in active_adapters:
         active.close()
 
 

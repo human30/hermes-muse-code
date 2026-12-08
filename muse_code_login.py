@@ -8,11 +8,14 @@ The flow parameters are compatible with the published behavior of oh-my-pi
 """
 
 import argparse
+import base64
+import http.client
 import json
 import os
+import socket
 import sys
+import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -24,8 +27,14 @@ KEY_URL = "https://api.meta.ai/muse-code/key"
 API_VERSION = "1.0.0"
 AUTH_CONTRACT_VERSION = 1
 REQUEST_TIMEOUT_SECS = 25
+MAX_BODY_BYTES = 64 * 1024
 MIN_POLL_INTERVAL_SECS = 1.0
 SLOW_DOWN_INCREMENT_SECS = 5.0
+_FORM_HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/x-www-form-urlencoded",
+    "x-api-version": API_VERSION,
+}
 TOKEN_ERRORS = frozenset({
     "access_denied", "expired_token", "invalid_grant", "invalid_client",
     "unauthorized_client", "unsupported_grant_type", "invalid_request",
@@ -36,88 +45,234 @@ class LoginError(Exception):
     """Fatal login failure with a human-readable message."""
 
 
-def _post_form(url, params):
-    """POST form-encoded params; return the decoded JSON body or raise."""
+class LoginTimeout(LoginError):
+    """A request or the whole login ran past its monotonic deadline."""
+
+
+class LoginCancelled(LoginError):
+    """The caller cancelled the login."""
+
+
+class _Budget:
+    """Monotonic deadline plus a cancel event shared by a request or a flow."""
+
+    def __init__(self, seconds, cancel=None, parent=None):
+        now = time.monotonic()
+        self.deadline = now + max(0.0, float(seconds))
+        self.cancel = cancel if cancel is not None else threading.Event()
+        if parent is not None:
+            self.deadline = min(self.deadline, parent.deadline)
+            self.cancel = parent.cancel
+
+    def remaining(self):
+        return self.deadline - time.monotonic()
+
+    def check(self):
+        if self.cancel.is_set():
+            raise LoginCancelled("login cancelled")
+        if self.remaining() <= 0:
+            raise LoginTimeout("login timed out")
+
+
+def _is_loopback(host):
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def _watchdog(held, budget, done, fired):
+    """Abort the socket when the deadline passes or the caller cancels.
+
+    Socket timeouts only bound each recv, so a server dripping bytes could
+    otherwise hold a request open indefinitely. Shutting the socket down from
+    here wakes any blocked read, including header and body phases.
+    """
+    while not done.wait(0.02):
+        if budget.cancel.is_set() or budget.remaining() <= 0:
+            fired.append("cancel" if budget.cancel.is_set() else "timeout")
+            sock = held[0] if held else None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+
+
+def _connect_in_budget(conn, budget):
+    """Bound the caller even if the system resolver blocks inside connect()."""
+    connected = threading.Event()
+    abandoned = threading.Event()
+    errors = []
+
+    def connect():
+        try:
+            conn.connect()
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            connected.set()
+            if abandoned.is_set():
+                conn.close()
+
+    threading.Thread(target=connect, daemon=True).start()
     try:
-        request = urllib.request.Request(
-            url,
-            data=urllib.parse.urlencode(params).encode(),
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "x-api-version": API_VERSION,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECS) as response:
-            return json.load(response), response.status
-    except urllib.error.HTTPError as exc:
-        raise LoginError(f"request to {url} failed: HTTP {exc.code}") from exc
-    except LoginError:
+        while not connected.wait(min(0.02, max(0, budget.remaining()))):
+            budget.check()
+        budget.check()
+        if errors:
+            raise errors[0]
+    except BaseException:
+        abandoned.set()
+        # An HTTP CONNECT may be reading proxy headers through a socket file;
+        # close alone cannot wake it while that file still has a reference.
+        sock = conn.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if connected.is_set():
+            conn.close()
+        raise
+
+
+def _connection(parts: urllib.parse.SplitResult, budget):
+    host = parts.hostname or ""
+    if parts.scheme == "https" and host:
+        conn_cls = http.client.HTTPSConnection
+    elif parts.scheme == "http" and _is_loopback(host):
+        conn_cls = http.client.HTTPConnection
+    else:
+        raise LoginError("refusing non-https authentication URL")
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    timeout = max(0.01, budget.remaining())
+    proxies = urllib.request.getproxies_environment()
+    proxy_url = proxies.get(parts.scheme)
+    if not proxy_url or urllib.request.proxy_bypass(parts.netloc):
+        return conn_cls(host, parts.port, timeout=timeout), path, {}
+
+    proxy = urllib.parse.urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+    if proxy.scheme != "http" or not proxy.hostname or proxy.path not in ("", "/") or proxy.query or proxy.fragment:
+        raise LoginError("unsupported authentication proxy; use an HTTP proxy with CONNECT for HTTPS")
+    proxy_headers = {}
+    if proxy.username is not None:
+        user = urllib.parse.unquote(proxy.username)
+        password = urllib.parse.unquote(proxy.password or "")
+        encoded = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        proxy_headers["Proxy-Authorization"] = f"Basic {encoded}"
+    conn = conn_cls(proxy.hostname, proxy.port or 80, timeout=timeout)
+    if parts.scheme == "https":
+        conn.set_tunnel(host, parts.port or 443, headers=proxy_headers)
+        return conn, path, {}
+    # HTTP origins are permitted only for local test peers.
+    return conn, urllib.parse.urlunsplit(parts._replace(fragment="")), {"Host": parts.netloc, **proxy_headers}
+
+
+def _request(url, data, headers, parent, *, lenient):
+    """One bounded HTTP POST; return (decoded JSON or None, status).
+
+    No redirects are followed (a redirect would replay credentials to another
+    host), the whole exchange shares one monotonic deadline, and the body is
+    capped. Errors never include response bodies or exception text.
+    """
+    budget = _Budget(REQUEST_TIMEOUT_SECS, parent=parent)
+    budget.check()
+    parts = urllib.parse.urlsplit(url)
+    try:
+        conn, path, proxy_headers = _connection(parts, budget)
+    except ValueError:
+        raise LoginError("invalid authentication proxy or endpoint configuration") from None
+    done = threading.Event()
+    fired = []
+    held = []  # http.client drops conn.sock once a response owns it
+    watcher = threading.Thread(
+        target=_watchdog, args=(held, budget, done, fired), daemon=True,
+    )
+    watcher.start()
+    response = None
+    try:
+        _connect_in_budget(conn, budget)
+        held.append(conn.sock)
+        budget.check()
+        conn.request("POST", path, body=data, headers={**headers, **proxy_headers})
+        response = conn.getresponse()
+        status = response.status
+        if 300 <= status < 400:
+            raise LoginError(f"request to {url} refused a redirect: HTTP {status}")
+        if status >= 400 and not lenient:
+            raise LoginError(f"request to {url} failed: HTTP {status}")
+        declared = response.getheader("Content-Length")
+        if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+            raise LoginError(f"response from {url} exceeded the size limit")
+        chunks, total = [], 0
+        while True:
+            budget.check()
+            chunk = response.read1(min(4096, MAX_BODY_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_BODY_BYTES:
+                raise LoginError(f"response from {url} exceeded the size limit")
+            chunks.append(chunk)
+        budget.check()
+        try:
+            return json.loads(b"".join(chunks).decode("utf-8")), status
+        except ValueError:
+            if lenient:
+                return None, status
+            raise LoginError(f"request to {url} failed: invalid JSON") from None
+    except LoginError as exc:
+        if fired or isinstance(exc, (LoginTimeout, LoginCancelled)):
+            raise _abort_error(url, budget, fired) from None
         raise
     except Exception as exc:
-        raise LoginError(f"request to {url} failed: {type(exc).__name__}") from exc
+        if fired or budget.cancel.is_set() or budget.remaining() <= 0:
+            raise _abort_error(url, budget, fired) from None
+        raise LoginError(f"request to {url} failed: {type(exc).__name__}") from None
+    finally:
+        done.set()
+        if response is not None:
+            response.close()
+        conn.close()
+        watcher.join(1)
 
 
-def _post_form_lenient(url, params):
+def _abort_error(url, budget, fired):
+    if budget.cancel.is_set() or "cancel" in fired:
+        return LoginCancelled("login cancelled")
+    return LoginTimeout(f"request to {url} timed out")
+
+
+def _post_form(url, params, cancel=None):
+    """POST form-encoded params; HTTP errors raise."""
+    return _request(url, urllib.parse.urlencode(params).encode(), _FORM_HEADERS,
+                    _Budget(REQUEST_TIMEOUT_SECS, cancel), lenient=False)
+
+
+def _post_form_lenient(url, params, budget=None):
     """POST form params; return (body, status) without raising on HTTP errors.
 
     The token endpoint answers pending/slow_down polls with HTTP errors as
     part of the normal flow: callers classify instead of catching.
     """
-    try:
-        request = urllib.request.Request(
-            url,
-            data=urllib.parse.urlencode(params).encode(),
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "x-api-version": API_VERSION,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECS) as response:
-            status = response.status
-            try:
-                return json.load(response), status
-            except Exception:
-                return None, status
-    except urllib.error.HTTPError as exc:
-        try:
-            return json.loads(exc.read().decode("utf-8", "replace")), exc.code
-        except Exception:
-            return None, exc.code
-    except Exception as exc:
-        raise LoginError(f"request to {url} failed: {type(exc).__name__}") from exc
+    return _request(url, urllib.parse.urlencode(params).encode(), _FORM_HEADERS,
+                    budget or _Budget(REQUEST_TIMEOUT_SECS), lenient=True)
 
 
-def _post_json(url, payload, bearer):
+def _post_json(url, payload, bearer, cancel=None):
     """POST a JSON payload with bearer auth; return the decoded body."""
-    try:
-        request = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode(),
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {bearer}",
-                "x-api-version": API_VERSION,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECS) as response:
-            return json.load(response), response.status
-    except urllib.error.HTTPError as exc:
-        raise LoginError(f"request to {url} failed: HTTP {exc.code}") from exc
-    except LoginError:
-        raise
-    except Exception as exc:
-        raise LoginError(f"request to {url} failed: {type(exc).__name__}") from exc
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {bearer}",
+        "x-api-version": API_VERSION,
+    }
+    return _request(url, json.dumps(payload).encode(), headers,
+                    _Budget(REQUEST_TIMEOUT_SECS, cancel), lenient=False)
 
 
-def device_authorize():
+def device_authorize(cancel=None):
     """Start the device flow; return device_code, user_code, urls, timing."""
-    body, _ = _post_form(DEVICE_URL, {"client_id": CLIENT_ID})
+    body, _ = _post_form(DEVICE_URL, {"client_id": CLIENT_ID}, cancel)
     if not isinstance(body, dict):
         raise LoginError("device authorization returned an unexpected response")
     required = ("device_code", "user_code", "verification_uri", "interval", "expires_in")
@@ -126,26 +281,37 @@ def device_authorize():
     return body
 
 
-def poll_token(device_code, interval_seconds, expires_in_seconds):
-    """Poll until the user completes the browser step; return access_token."""
+def poll_token(device_code, interval_seconds, expires_in_seconds, cancel=None):
+    """Poll until the user completes the browser step; return access_token.
+
+    The expiry deadline is monotonic and covers every request (including slow
+    bodies) and every wait; ``cancel`` (a threading.Event) interrupts both.
+    """
     interval = max(MIN_POLL_INTERVAL_SECS, float(interval_seconds or 5))
-    deadline = time.time() + float(expires_in_seconds or 600)
+    overall = _Budget(float(600 if expires_in_seconds is None else expires_in_seconds), cancel)
     slow_downs = 0
-    while time.time() < deadline:
-        body, _ = _post_form_lenient(
-            TOKEN_URL,
-            {
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                "client_id": CLIENT_ID,
-                "device_code": device_code,
-            },
-        )
+    while True:
+        try:
+            overall.check()
+            body, _ = _post_form_lenient(
+                TOKEN_URL,
+                {
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "client_id": CLIENT_ID,
+                    "device_code": device_code,
+                },
+                _Budget(REQUEST_TIMEOUT_SECS, parent=overall),
+            )
+        except LoginCancelled:
+            raise
+        except LoginTimeout:
+            break
         if not isinstance(body, dict):
             body = {"error": "unreadable token response"}
         error = body.get("error")
         if not error:
             access = body.get("access_token")
-            if not access:
+            if not access or not isinstance(access, str):
                 raise LoginError("token response has no access_token")
             return access
         if error == "slow_down":
@@ -154,18 +320,19 @@ def poll_token(device_code, interval_seconds, expires_in_seconds):
         elif error != "authorization_pending":
             detail = error if isinstance(error, str) and error in TOKEN_ERRORS else "unknown token error"
             raise LoginError(f"login failed: {detail}")
-        remaining = deadline - time.time()
+        remaining = overall.remaining()
         if remaining <= 0:
             break
-        time.sleep(min(interval, remaining))
+        if overall.cancel.wait(min(interval, remaining)):
+            raise LoginCancelled("login cancelled")
     if slow_downs:
         raise LoginError("login timed out after slow_down responses (check VM clock drift)")
     raise LoginError("login timed out waiting for browser approval")
 
 
-def mint_key(access_token, onboard=True):
+def mint_key(access_token, onboard=True, cancel=None):
     """Exchange the account token for the stable subscription key."""
-    body, _ = _post_json(KEY_URL, {"onboard": bool(onboard)}, access_token)
+    body, _ = _post_json(KEY_URL, {"onboard": bool(onboard)}, access_token, cancel)
     if not isinstance(body, dict):
         raise LoginError("key endpoint returned an unexpected response")
     if body.get("is_subs_active") is False:
@@ -190,7 +357,7 @@ def mint_key(access_token, onboard=True):
     }
 
 
-def write_cache(credentials, path):
+def write_cache(credentials, path, *, confined_home=None):
     """Persist credentials with owner-only permissions where supported.
 
     Retention minimization: only apiKey/accountId/email touch disk. The
@@ -204,26 +371,62 @@ def write_cache(credentials, path):
     }
     if credentials.get("email"):
         cached["email"] = credentials["email"]
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cached, fh, indent=2)
+    import stat
+    import tempfile
+    from pathlib import Path
+
+    target = Path(path).absolute()
+
+    def check():
+        if confined_home is not None and not target.resolve().is_relative_to(Path(confined_home).resolve()):
+            raise OSError("cache path outside active profile")
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("cache target is not a regular unlinked file")
+
+    check()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    check()
+    fd, staging = tempfile.mkstemp(prefix=".muse-code-", dir=target.parent)
     try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass  # Windows ACLs: file inherits user profile permissions
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cached, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        check()
+        os.replace(staging, target)
+    finally:
+        try:
+            os.unlink(staging)
+        except FileNotFoundError:
+            pass
 
 
 def main(argv=None, *, open_browser=True):
     parser = argparse.ArgumentParser(description="Meta device-code login for muse-code")
     parser.add_argument("--cache", default=None, help="credential cache path")
     args = parser.parse_args(argv)
-    home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
-    cache = args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip() or os.path.join(
-        home, "muse-code-sub.json"
-    )
+    if __package__:
+        from . import _login_cache_target
+
+        try:
+            cache, confined_home = _login_cache_target(args.cache)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        from cache_path import resolve_cache_path
+
+        home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
+        confined_home = None
+        cache = resolve_cache_path(home, args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip())
+    if not cache:
+        parser.error("credential cache must belong to the active Hermes profile")
+    cancel = threading.Event()
     try:
-        device = device_authorize()
+        device = device_authorize(cancel)
         url = device.get("verification_uri_complete") or device["verification_uri"]
         print(f"Open {url}")
         print(f"Enter code: {device['user_code']}")
@@ -232,11 +435,18 @@ def main(argv=None, *, open_browser=True):
                 webbrowser.open(url)
             except Exception:
                 pass
-        access = poll_token(device["device_code"], device["interval"], device["expires_in"])
-        credentials = mint_key(access)
-        write_cache(credentials, cache)
+        access = poll_token(device["device_code"], device["interval"], device["expires_in"], cancel)
+        credentials = mint_key(access, cancel=cancel)
+        write_cache(credentials, cache, confined_home=confined_home)
+    except KeyboardInterrupt:
+        cancel.set()
+        print("Login cancelled.", file=sys.stderr)
+        return 130
     except LoginError as exc:
         print(f"Login failed: {exc}", file=sys.stderr)
+        return 1
+    except OSError:
+        print("Login failed: secure credential cache update failed.", file=sys.stderr)
         return 1
     print("Signed in. Model access depends on Meta's subscription policy.")
     return 0

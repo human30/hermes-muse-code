@@ -1,4 +1,4 @@
-# Muse wire adapter contract (v3)
+# Muse wire adapter contract (v4)
 
 Every Muse Code plugin in this family sends subscription inference through the same local
 adapter. This file pins the wire rules; `ADAPTER_VERSION` in the code is the matching constant.
@@ -82,8 +82,19 @@ rejects it, and bump `ADAPTER_VERSION`.
    host that replays provider items can keep the encrypted reasoning item.
 6. **Version header.** `x-api-version: 1.0.0` is added when the host did not set it.
 7. Unknown fields are preserved untouched, and the caller's body object is never mutated.
+8. **Responses tool-name length.** Oversized flat function names (including retained call history)
+   use a deterministic ASCII identifier no longer than 64 characters. Names with the same prefix
+   remain distinct; occupied aliases receive a bounded numeric suffix. The map is request-local and
+   reversed in the response. Unsupported oversized nested declarations still fail validation.
+9. **Cache policy.** On ordinary sends, the profile's explicit retention applies only when the
+   request omitted the field. A supplied value, including `null`, wins and `store` is untouched.
+   The adapter adds no automatic transient retries. A client retry of the same request through the
+   same adapter prepares the same body; the SDK's normal HTTP 429 retry is covered offline.
 
 ## Automatic fallback
+
+The legacy provider-refusal path below is separate from the length limit and ordinary SDK
+retries. Requests admitted only by the new length normalization do not enter this path.
 
 If Meta refuses a request with `client_attestation_denied` even after these
 rules, the adapter retries the same request once with every flat function tool

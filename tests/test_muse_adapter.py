@@ -56,7 +56,7 @@ def tool(name, **extra):
 
 
 def test_contract_version_upstream_and_collision_set_are_pinned():
-    assert adapter.ADAPTER_VERSION == 3
+    assert adapter.ADAPTER_VERSION == 4
     assert adapter.DEFAULT_UPSTREAM == "https://api.meta.ai"
     assert adapter.DEFAULT_PORTS == (43219, 43220, 43221, 43222)
     for name in (
@@ -329,6 +329,126 @@ def _post(url, payload, headers=None):
         },
     )
     return urllib.request.urlopen(request, timeout=10)
+
+
+def test_first_request_keeps_64_char_names_and_rejects_oversized_unsupported_shapes():
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"ok": True}))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with _post(running.base_url + "/responses", {"tools": [tool("x" * 64)]}) as response:
+            assert response.status == 200
+        for url, name in (
+            ("/chat/completions", tool("x" * 65)),
+            ("/responses", {"type": "function", "function": {"name": "x" * 65}}),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as error:
+                _post(running.base_url + url, {"tools": [name]})
+            assert error.value.code == 400
+            error.value.close()
+        assert len(upstream.requests) == 1
+        assert json.loads(upstream.requests[0]["body"])["tools"][0]["name"] == "x" * 64
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_responses_length_aliases_stay_stable_and_request_local():
+    long_a, long_b = "mcp_server__" + "x" * 64 + "a", "mcp_server__" + "x" * 64 + "b"
+    declared = [tool(long_a), tool(long_b)]
+
+    def prepare(tools):
+        return adapter._prepare_normal_request({"tools": tools}, responses=True, prompt_cache_retention=None)
+
+    base_plan = prepare(declared).plan.aliases
+    reserved = base_plan[long_a]
+    collision_tools = [*declared, tool(reserved)]
+    collided = prepare(collision_tools).plan
+    assert collided.aliases == prepare(list(reversed(collision_tools))).plan.aliases
+    assert collided.aliases[long_a].endswith("_2")
+    assert len(set(collided.aliases.values()) | {reserved}) == 3
+    assert all(len(name) <= 64 for name in collided.reverse)
+    assert prepare(declared).plan.aliases == base_plan
+    assert [t["name"] for t in declared] == [long_a, long_b]
+
+
+def test_length_alias_roundtrips_responses_definitions_history_deltas_and_final_calls():
+    long_name = "mcp_demo_server__" + "operation_" * 8
+    long_history_only = "mcp_demo_server__" + "retired_tool_" * 8
+
+    def respond(record, handler):
+        sent = json.loads(record["body"])
+        wire_name = sent["tools"][0]["name"]
+        call = {"type": "function_call", "id": "fn", "name": wire_name, "arguments": ""}
+        _send_sse(handler, [
+            {"type": "response.output_item.added", "item": call},
+            {"type": "response.function_call_arguments.delta", "item_id": "fn", "name": wire_name, "delta": "{}"},
+            {"type": "response.output_item.done", "item": call},
+            {"type": "response.completed", "response": {"tools": sent["tools"], "output": [call]}},
+        ])
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        req = {"tools": [tool(long_name)], "input": [
+            {"type": "function_call", "name": long_name},
+            {"type": "function_call", "name": long_history_only},
+        ]}
+        with _post(running.base_url + "/responses", req) as response:
+            added, delta, done, final = _events_of(response.read())
+        sent = json.loads(upstream.requests[0]["body"])
+        assert len(sent["tools"][0]["name"]) <= 64
+        assert sent["input"][0]["name"] == sent["tools"][0]["name"]
+        assert len(sent["input"][1]["name"]) <= 64 and sent["input"][1]["name"] != long_history_only
+        assert added["item"]["name"] == delta["name"] == done["item"]["name"] == long_name
+        assert final["response"]["tools"][0]["name"] == final["response"]["output"][0]["name"] == long_name
+        assert done["item"]["arguments"] == "{}"
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_length_normalized_request_does_not_enter_legacy_refusal_retry():
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"error": {"code": "client_attestation_denied"}}, status=403))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            _post(running.base_url + "/responses", {"tools": [tool("x" * 65), tool("synthetic_short")]})
+        with error.value as response:
+            assert response.code == 403
+            assert json.load(response)["error"]["code"] == "client_attestation_denied"
+        assert len(upstream.requests) == 1
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_first_sse_event_arrives_before_upstream_finishes():
+    sentinel = 'data: {"delta":"한"}\n\n'.encode()
+    release = threading.Event()
+
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        split = sentinel.index("한".encode()) + 1
+        handler.wfile.write(sentinel[:split])
+        handler.wfile.flush()
+        handler.wfile.write(sentinel[split:])
+        handler.wfile.flush()
+        release.wait(timeout=15)
+
+    upstream = _FakeUpstream(respond)
+    running = None
+    try:
+        running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+        with _post(running.base_url + "/responses", {"stream": True}) as response:
+            assert json.loads(response.readline().decode().split(":", 1)[1]) == {"delta": "한"}
+            assert not release.is_set()
+    finally:
+        release.set()
+        if running is not None:
+            running.close()
+        upstream.close()
 
 
 def test_proxy_rewrites_the_request_and_restores_the_streamed_answer():
@@ -611,6 +731,130 @@ def test_a_busy_candidate_port_falls_through_to_the_next_one():
         blocker.close()
 
 
+# -- prompt_cache_retention profile fallback --------------------------------
+
+
+def test_retention_fallback_is_off_by_default_and_never_forces_24h():
+    body = adapter.transform_request_body({"model": "m"}).body
+    assert "prompt_cache_retention" not in body
+    assert "store" not in body
+    assert adapter.start_adapter.__kwdefaults__["prompt_cache_retention"] is None
+
+
+def test_retention_fallback_applies_only_when_the_request_omits_the_key():
+    adapted = adapter.transform_request_body({"model": "m"}, prompt_cache_retention="in_memory")
+    assert adapted.body["prompt_cache_retention"] == "in_memory"
+    assert "prompt_cache_retention=profile fallback" in adapted.notes
+    explicit = adapter.transform_request_body(
+        {"prompt_cache_retention": "24h"}, prompt_cache_retention="in_memory"
+    ).body
+    assert explicit["prompt_cache_retention"] == "24h"
+    null = adapter.transform_request_body(
+        {"prompt_cache_retention": None}, prompt_cache_retention="in_memory"
+    ).body
+    assert null["prompt_cache_retention"] is None
+
+
+@pytest.mark.parametrize("store", [False, True])
+def test_retention_fallback_preserves_store(store):
+    body = adapter.transform_request_body(
+        {"store": store}, prompt_cache_retention="in_memory"
+    ).body
+    assert body["store"] is store
+
+
+@pytest.mark.parametrize("bad", ["", "  ", 24, ["24h"]])
+def test_retention_fallback_rejects_invalid_values(bad):
+    with pytest.raises(ValueError):
+        adapter.start_adapter(ports=(0,), prompt_cache_retention=bad)
+
+
+def test_proxy_applies_the_profile_fallback_and_keeps_request_override_and_store():
+    upstream = _FakeUpstream(lambda record, handler: _send_json(handler, {"output": []}))
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), prompt_cache_retention="in_memory"
+    )
+    try:
+        _post(running.base_url + "/responses", {"store": False}).read()
+        _post(
+            running.base_url + "/responses",
+            {"store": False, "prompt_cache_retention": "24h"},
+        ).read()
+        _post(running.base_url + "/responses", {"stream": False, "store": True}).read()
+        # Unadapted paths are relayed untouched.
+        _post(running.base_url + "/embeddings", {"input": "x"}).read()
+    finally:
+        running.close()
+        upstream.close()
+    sent = [json.loads(r["body"]) for r in upstream.requests]
+    assert sent[0]["prompt_cache_retention"] == "in_memory" and sent[0]["store"] is False
+    assert sent[1]["prompt_cache_retention"] == "24h" and sent[1]["store"] is False
+    assert sent[2]["prompt_cache_retention"] == "in_memory" and sent[2]["store"] is True
+    assert "prompt_cache_retention" not in sent[3]
+
+
+def test_proxy_adds_no_retention_without_a_profile_setting_and_passthrough_skips_it():
+    upstream = _FakeUpstream(lambda record, handler: _send_json(handler, {"output": []}))
+    plain = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        _post(plain.base_url + "/responses", {"store": False}).read()
+    finally:
+        plain.close()
+    off = adapter.start_adapter(
+        upstream=upstream.origin,
+        ports=(0,),
+        passthrough=True,
+        prompt_cache_retention="in_memory",
+    )
+    try:
+        _post(off.base_url + "/responses", {"store": False}).read()
+    finally:
+        off.close()
+        upstream.close()
+    assert all("prompt_cache_retention" not in json.loads(r["body"]) for r in upstream.requests)
+
+
+def test_retention_settings_use_independent_running_adapters():
+    first = adapter.start_adapter(ports=(0,), prompt_cache_retention="in_memory")
+    assert adapter.start_adapter(ports=(0,), prompt_cache_retention="in_memory") is first
+    second = adapter.start_adapter(ports=(0,))
+    try:
+        assert second is not first and not first.closed
+    finally:
+        second.close()
+
+
+# -- termination contract (synthetic localhost upstream) ----------------------
+
+
+def _event_bytes(event):
+    return f"event: {event['type']}\ndata: {json.dumps(event, separators=(',', ':'), ensure_ascii=False)}\n\n".encode()
+
+
+def _stream_through_proxy(chunks, *, trailing=None, payload=None):
+    """Serve ``chunks`` then close; return (status, bytes) as the consumer sees them."""
+
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        for chunk in chunks:
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with _post(
+            running.base_url + "/responses",
+            payload or {"stream": True, "tools": [tool("bash")]},
+        ) as response:
+            return response.status, response.read()
+    finally:
+        running.close()
+        upstream.close()
+
+
 def _health_url(base_url):
     return base_url.rsplit("/v1", 1)[0] + adapter.HEALTH_PATH
 
@@ -677,6 +921,162 @@ def test_relayed_responses_carry_the_adapter_version_header():
     finally:
         running.close()
         upstream.close()
+
+
+def _events_of(raw):
+    out = []
+    for line in raw.decode().splitlines():
+        if line.startswith("data:"):
+            out.append(json.loads(line[5:]))
+    return out
+
+
+def test_eof_mid_text_emits_error_without_a_synthetic_completion():
+    chunks = [
+        _event_bytes({"type": "response.created", "response": {"output": []}}),
+        _event_bytes({"type": "response.output_text.delta", "delta": "안녕"}),
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.del',
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    assert status == 200
+    assert raw.startswith(b"".join(chunks[:2]))
+    assert _events_of(raw)[-1]["code"] == "upstream_stream_truncated"
+    text = raw.decode()
+    assert "response.completed" not in text and "response.incomplete" not in text
+    assert "response.failed" not in text and "[DONE]" not in text
+
+
+def test_eof_mid_tool_arguments_keeps_the_restored_name_and_never_completes_the_call():
+    chunks = [
+        _event_bytes(
+            {
+                "type": "response.output_item.added",
+                "item": {"type": "function_call", "id": "fc_1", "name": "client_bash", "arguments": ""},
+            }
+        ),
+        _event_bytes(
+            {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"comm'}
+        ),
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    events = _events_of(raw)
+    assert status == 200
+    assert [e["type"] for e in events] == [
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "error",
+    ]
+    assert events[0]["item"]["name"] == "bash"
+    assert b"client_bash" not in raw
+    assert b"output_item.done" not in raw and b"arguments.done" not in raw
+    assert b"response.completed" not in raw
+
+
+def test_an_sse_error_inside_http_200_is_relayed_verbatim_and_status_stays_200():
+    error = {
+        "type": "error",
+        "code": "server_error",
+        "message": "synthetic upstream failure",
+    }
+    failed = {"type": "response.failed", "response": {"status": "failed", "error": error}}
+    chunks = [
+        _event_bytes({"type": "response.created", "response": {"output": []}}),
+        _event_bytes(error),
+        _event_bytes(failed),
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    assert status == 200
+    assert raw == b"".join(chunks)
+    assert [e["type"] for e in _events_of(raw)] == [
+        "response.created",
+        "error",
+        "response.failed",
+    ]
+
+
+def test_a_response_incomplete_terminal_is_relayed_without_becoming_completed():
+    incomplete = {
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [],
+        },
+    }
+    chunks = [
+        _event_bytes({"type": "response.output_text.delta", "delta": "partial"}),
+        _event_bytes(incomplete),
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    events = _events_of(raw)
+    assert status == 200
+    assert events[-1] == incomplete
+    assert all(e["type"] != "response.completed" for e in events)
+
+
+def test_upstream_short_content_length_emits_an_explicit_error():
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", "100000")
+        handler.end_headers()
+        handler.wfile.write(_event_bytes({"type": "response.output_text.delta", "delta": "x"}))
+        handler.wfile.flush()
+
+    upstream = _FakeUpstream(respond)
+    log_lines = []
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), log=log_lines.append
+    )
+    try:
+        with _post(running.base_url + "/responses", {"stream": True}) as response:
+            raw = response.read()
+    finally:
+        running.close()
+        upstream.close()
+    assert b"response.output_text.delta" in raw
+    for forbidden in (b"response.completed", b"response.failed", b"[DONE]"):
+        assert forbidden not in raw
+
+
+def test_consumer_cancel_closes_silent_upstream_without_waiting_for_another_chunk():
+    closed = threading.Event()
+
+    def respond(record, handler):
+        if record["path"].endswith("/models"):
+            _send_json(handler, {"data": []})
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(_event_bytes({"type": "response.output_text.delta", "delta": "a"}))
+        handler.wfile.flush()
+        # A server that sends nothing else still observes the adapter's FIN.
+        handler.connection.settimeout(3)
+        try:
+            if handler.connection.recv(1) == b"":
+                closed.set()
+        except ConnectionResetError:
+            closed.set()
+        except TimeoutError:
+            pass
+
+    upstream = _FakeUpstream(respond)
+    log_lines = []
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), log=log_lines.append
+    )
+    try:
+        response = _post(running.base_url + "/responses", {"stream": True})
+        assert b"response.output_text.delta" in response.readline()
+        response.close()  # consumer cancel
+        assert closed.wait(timeout=1.5), "silent upstream was not released promptly after consumer cancel"
+        with urllib.request.urlopen(running.base_url + "/models", timeout=10) as health:
+            assert health.status == 200
+    finally:
+        running.close()
+        upstream.close()
+    assert not any("Authorization" in line or "sentinel" in line for line in log_lines)
 
 
 def test_a_refused_request_is_logged_once_with_status_and_port(monkeypatch):
