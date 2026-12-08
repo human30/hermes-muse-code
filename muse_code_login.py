@@ -370,17 +370,19 @@ def main(argv=None, *, open_browser=True):
     parser.add_argument("--cache", default=None, help="credential cache path")
     args = parser.parse_args(argv)
     if __package__:
-        from . import _credential_scope, default_credentials_path
+        from . import _login_cache_target
 
-        cache = default_credentials_path(args.cache)
-        home, _, routed = _credential_scope()
+        try:
+            cache, confined_home = _login_cache_target(args.cache)
+        except ValueError as exc:
+            parser.error(str(exc))
     else:
         from cache_path import resolve_cache_path
 
         home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
-        routed = False
+        confined_home = None
         cache = resolve_cache_path(home, args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip())
-    if not cache or home is None:
+    if not cache:
         parser.error("credential cache must belong to the active Hermes profile")
     cancel = threading.Event()
     try:
@@ -395,7 +397,7 @@ def main(argv=None, *, open_browser=True):
                 pass
         access = poll_token(device["device_code"], device["interval"], device["expires_in"], cancel)
         credentials = mint_key(access, cancel=cancel)
-        write_cache(credentials, cache, confined_home=home if routed else None)
+        write_cache(credentials, cache, confined_home=confined_home)
     except KeyboardInterrupt:
         cancel.set()
         print("Login cancelled.", file=sys.stderr)

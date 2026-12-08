@@ -93,6 +93,28 @@ def default_credentials_path(explicit=None) -> str | None:
     return resolve_cache_path(home, override, confined=routed)
 
 
+def _login_cache_target(explicit=None):
+    """Return the same fixed cache read by the resolver in shared mode."""
+    home, scope, routed = _credential_scope()
+    if home is None:
+        raise ValueError("Muse Code login requires a bound Hermes profile.")
+    if not _shared_cache_selected():
+        return default_credentials_path(explicit), home if routed else None
+
+    from hermes_constants import get_default_hermes_root
+
+    root = get_default_hermes_root(home=home).resolve()
+    if home.resolve() != root:
+        raise ValueError("Renew the shared Muse Code login in the root Hermes profile.")
+    fixed = root / CREDENTIALS_FILENAME
+    for override in (scope.get(CREDENTIALS_ENV_VAR), explicit):
+        if override:
+            candidate = resolve_cache_path(root, str(override).strip(), confined=True)
+            if candidate is None or Path(os.path.normpath(candidate)) != fixed:
+                raise ValueError("Shared Muse Code login requires the fixed root cache; remove the conflicting cache override.")
+    return str(fixed), root
+
+
 def _cache_key(blob) -> str:
     key = blob.get("apiKey", "") if isinstance(blob, dict) else ""
     return key.strip() if isinstance(key, str) else ""
@@ -260,14 +282,12 @@ def _run_browser_login(*, open_browser=True):
 def _auth_handler(action, args):
     if action != "add":
         return False
-    home, _, _ = _credential_scope()
-    if home is None:
-        raise SystemExit("Muse Code login requires a bound Hermes profile.")
-    if _shared_cache_selected():
-        from hermes_constants import get_default_hermes_root
-
-        if home.resolve() != get_default_hermes_root(home=home).resolve():
-            raise SystemExit("Renew the shared Muse Code login in the root Hermes profile.")
+    try:
+        target, _ = _login_cache_target()
+        if target is None:
+            raise ValueError("Muse Code cache must belong to the active Hermes profile.")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     if _run_browser_login(open_browser=not getattr(args, "no_browser", False)) != 0:
         raise SystemExit("Muse Code login failed.")
     return True

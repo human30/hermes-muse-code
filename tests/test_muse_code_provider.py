@@ -365,6 +365,33 @@ def test_shared_secondary_login_stops_before_browser(tmp_path, monkeypatch):
         browser.assert_not_called()
 
 
+@pytest.mark.parametrize("cache_exists", [False, True])
+def test_root_shared_login_refuses_conflicting_override(tmp_path, monkeypatch, cache_exists):
+    module, profiles = _load_plugin()
+    fixed = tmp_path / "muse-code-sub.json"
+    if cache_exists:
+        fixed.write_text('{"apiKey":"synthetic-old"}')
+        fixed.chmod(0o600)
+    settings = {"MUSE_CODE_SUB_CREDENTIALS": "custom.json"}
+    monkeypatch.setattr(module, "_credential_scope", lambda: (tmp_path, settings, False))
+    monkeypatch.setattr(module, "_shared_cache_selected", lambda: True)
+    constants = types.ModuleType("hermes_constants")
+    setattr(constants, "get_default_hermes_root", lambda **_: tmp_path)
+    with patch.dict(sys.modules, {"hermes_constants": constants}), patch.object(module, "_run_browser_login") as browser:
+        with pytest.raises(SystemExit, match="fixed root cache"):
+            profiles["muse-code"].auth_handler("add", None)
+        browser.assert_not_called()
+        assert fixed.exists() == cache_exists
+        if cache_exists:
+            assert json.loads(fixed.read_text())["apiKey"] == "synthetic-old"
+        assert not (tmp_path / "custom.json").exists()
+        settings.clear()
+        assert module._login_cache_target() == (str(fixed), tmp_path)
+        monkeypatch.setattr(module, "_shared_cache_selected", lambda: False)
+        settings["MUSE_CODE_SUB_CREDENTIALS"] = "custom.json"
+        assert module._login_cache_target() == (str(tmp_path / "custom.json"), None)
+
+
 def test_shared_cache_unsupported_platform_is_fail_closed(tmp_path, monkeypatch, caplog):
     module, profiles = _load_plugin()
     monkeypatch.setattr(module, "_credential_scope", lambda: (tmp_path, {}, False))
