@@ -218,7 +218,15 @@ def main(argv=None, *, open_browser=True):
     parser = argparse.ArgumentParser(description="Meta device-code login for muse-code")
     parser.add_argument("--cache", default=None, help="credential cache path")
     args = parser.parse_args(argv)
-    home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
+    home = ""
+    try:
+        from hermes_constants import get_hermes_home_override
+
+        home = (get_hermes_home_override() or "").strip()
+    except Exception:
+        pass
+    if not home:
+        home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
     cache = args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip() or os.path.join(
         home, "muse-code-sub.json"
     )

@@ -62,9 +62,17 @@ def default_credentials_path() -> str:
     override = os.getenv(CREDENTIALS_ENV_VAR, "").strip()
     if override:
         return override
-    home = os.getenv("HERMES_HOME", "").strip() or os.path.join(
-        os.path.expanduser("~"), ".hermes"
-    )
+    home = ""
+    try:
+        from hermes_constants import get_hermes_home_override
+
+        home = (get_hermes_home_override() or "").strip()
+    except Exception:
+        pass
+    if not home:
+        home = os.getenv("HERMES_HOME", "").strip() or os.path.join(
+            os.path.expanduser("~"), ".hermes"
+        )
     return os.path.join(home, CREDENTIALS_FILENAME)
 
 
@@ -82,24 +90,14 @@ def read_cached_key(path: str | None = None) -> str:
 
 
 def _ensure_subscription_key() -> None:
-    """Keep the provider env var aligned with the login cache.
+    """No-op on Hermes >=0.23 where ``resolve_api_key_secret`` supplies the key.
 
-    Refresh the value when the cache changed, remove it when the cache is gone,
-    and never overwrite a value the user set explicitly.
+    Exporting the cached key into ``os.environ["MUSE_CODE_SUB_TOKEN"]`` causes
+    Hermes's credential pool on the launch profile to auto-seed an env entry
+    pinned to ``https://api.meta.ai/v1``, bypassing ``runtime_base_url()`` and
+    the loopback wire adapter.
     """
-    global _ENV_KEY_OWNED
-    explicit = os.getenv(ENV_VAR, "").strip()
-    if explicit and explicit != _ENV_KEY_OWNED:
-        _ENV_KEY_OWNED = None
-        return
-    key = read_cached_key()
-    if key:
-        if key != _ENV_KEY_OWNED:
-            os.environ[ENV_VAR] = key
-            _ENV_KEY_OWNED = key
-    elif _ENV_KEY_OWNED is not None:
-        os.environ.pop(ENV_VAR, None)
-        _ENV_KEY_OWNED = None
+    return
 
 
 def _explicit_env_key() -> str:
