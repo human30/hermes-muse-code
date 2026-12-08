@@ -66,8 +66,8 @@ rate-limited and the plugin never re-mints on its own.
   example a worker without a readable login cache). Hermes merges it with the live results and
   deduplicates, so the same ids appear either way. `muse-wonder-full-1.0` (Power/Maximum tier) is
   deliberately absent, so the fallback never advertises a model most subscriptions cannot use.
-- Exports the cached key as `MUSE_CODE_SUB_TOKEN`, refreshed on cache changes; an explicit value
-  always wins.
+- Resolves the key from the active profile's auth scope or cache on demand. It never exports
+  cached credentials into the shared process environment or reads an inherited credential pool.
 - Runs stdlib-only: no runtime dependencies beyond the Hermes host.
 
 ## Requirements
@@ -80,12 +80,12 @@ rate-limited and the plugin never re-mints on its own.
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
-| `MUSE_CODE_SUB_TOKEN` | Explicit subscription key. Wins over the cache; set it to pin a key manually. | from the login cache |
-| `MUSE_CODE_SUB_CREDENTIALS` | Overrides the path of the credential cache. | `$HERMES_HOME/muse-code-sub.json` |
+| `MUSE_CODE_SUB_TOKEN` | Explicit subscription key in the profile's auth scope. In standalone mode an explicit process value is also supported if no scope is bound. | unset |
+| `MUSE_CODE_SUB_CREDENTIALS` | Overrides the cache path. A routed profile can use only its own scoped setting, and the target must stay inside its profile home. | `<active Hermes home>/muse-code-sub.json` |
 | `MUSE_CODE_ADAPTER` | `off` keeps the proxy but disables the reshaping and normalization. | unset |
 
 Select the `muse-code` provider in `hermes model` or via `--provider muse-code`. The
-provider base URL is the loopback adapter's `/v1` origin (`http://127.0.0.1:<port>/v1`),
+inference uses the loopback adapter's `/v1` origin (`http://127.0.0.1:<port>/v1`), started on demand,
 forwarding to `https://api.meta.ai/v1`; there is no endpoint override (`META_BASE_URL` is
 ignored). If no loopback port binds, the provider falls back to `https://api.meta.ai/v1`
 directly and logs a warning.
@@ -117,7 +117,8 @@ extends that consent to those calls too. Pick the plain id when you want the sta
 ### The provider shows as unconfigured
 
 No completed login was found: run `hermes auth add muse-code`. A missing or empty cache means no
-login completed yet under the same `HERMES_HOME` as the Hermes process.
+login completed yet under the active profile's Hermes home. A symlink pointing into another
+profile (including the gateway launch profile) is deliberately not accepted by routed profiles.
 
 If `hermes auth status muse-code` reports a login but chat says "No usable credentials found for
 provider 'muse-code'", the running Hermes has a plugin older than 0.6.4, which only exported the key

@@ -119,20 +119,17 @@ def test_provider_registered_with_expected_wiring(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "cache.json"))
     module, registered = _load_plugin()
     profile = registered["muse-code"]
-    # Inference goes through the loopback wire adapter, not the direct endpoint.
-    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/v1", profile.base_url)
+    assert profile.base_url == module.DEFAULT_BASE_URL
     assert module.DEFAULT_BASE_URL == "https://api.meta.ai/v1"
     assert profile.api_mode == "codex_responses"
     assert profile.auth_type == "api_key"
-    assert profile.env_vars == ("MUSE_CODE_SUB_TOKEN",)
+    assert profile.env_vars == ()
     assert profile.fallback_models == (
         "muse-wonder-1.0",
         "muse-wonder-1.0-contributor",
         "muse-spark-1.3",
         "muse-spark-1.3-contributor",
-        "muse-spark-1.2",
-        "muse-spark-1.2-contributor",
-        "muse-spark-1.1",
+        "muse-ember-1.0",
     )
 
 
@@ -203,7 +200,8 @@ def test_auth_handler_runs_the_device_flow_and_updates_the_cache(tmp_path, monke
         assert registered["muse-code"].auth_handler("add", types.SimpleNamespace()) is True
     assert opened == [DEVICE_OK["verification_uri_complete"]]
     assert json.loads(cache.read_text())["apiKey"] == "LLM|fresh"
-    assert os.environ["MUSE_CODE_SUB_TOKEN"] == "LLM|fresh"
+    assert "MUSE_CODE_SUB_TOKEN" not in os.environ
+    assert registered["muse-code"].resolve_api_key_secret() == ("LLM|fresh", "muse-code-sub")
     output = capsys.readouterr().out
     assert "ABCD-EFGH" in output
     assert "LLM|fresh" not in output
@@ -216,17 +214,10 @@ def test_cached_key_resolution(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
     module, _ = _load_plugin()
     assert module.read_cached_key() == "LLM|k"
-    module._ensure_subscription_key()
-    assert os.environ["MUSE_CODE_SUB_TOKEN"] == "LLM|k"
+    assert "MUSE_CODE_SUB_TOKEN" not in os.environ
 
 
 def test_api_key_secret_hook_reads_the_cache(tmp_path, monkeypatch):
-    """The credential must come from the hook, not the env var it mirrors.
-
-    ``MUSE_CODE_SUB_TOKEN`` is only set in the process that imported the plugin:
-    a resolver running in another process (plugin-host profile) or in a gateway
-    that outlived the login never sees it and reports "No usable credentials".
-    """
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"apiKey": "LLM|seam"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
@@ -240,106 +231,86 @@ def test_api_key_secret_hook_leaves_an_explicit_env_value_alone(tmp_path, monkey
     cache.write_text(json.dumps({"apiKey": "LLM|cached"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
     _, registered = _load_plugin(env={"MUSE_CODE_SUB_TOKEN": "LLM|explicit"})
-    assert registered["muse-code"].resolve_api_key_secret() is None
+    assert registered["muse-code"].resolve_api_key_secret() == ("LLM|explicit", "MUSE_CODE_SUB_TOKEN")
 
 
 def test_api_key_secret_hook_is_a_miss_without_a_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "absent.json"))
     _, registered = _load_plugin()
-    assert registered["muse-code"].resolve_api_key_secret() is None
+    assert registered["muse-code"].resolve_api_key_secret() == ("", "muse-code-sub")
 
 
-def test_base_url_uses_the_loopback_adapter(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "c.json"))
-    monkeypatch.setenv("META_BASE_URL", "https://attacker.test/v1")
-    _, registered = _load_plugin()
-    base_url = registered["muse-code"].base_url
-    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/v1", base_url)
-    assert "attacker.test" not in base_url
-
-
-def test_runtime_base_url_returns_the_adapter(tmp_path, monkeypatch):
-    """Runtime credential resolution must be routed through the adapter.
-
-    ``ProviderProfile.runtime_base_url`` is the only hook Hermes reads when it
-    builds the inference base URL; without the override every request bypasses
-    the adapter and Meta answers 403.
-    """
-    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "c.json"))
-    _, registered = _load_plugin()
-    profile = registered["muse-code"]
-    assert profile.runtime_base_url(
-        api_key="LLM|k", default="https://api.meta.ai/v1", env_url=""
-    ) == profile.base_url
-    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/v1", profile.base_url)
-
-
-def test_adapter_bind_failure_falls_back_to_the_direct_endpoint(
-    tmp_path, monkeypatch, caplog
-):
-    """A missing loopback port keeps the pre-adapter endpoint and warns."""
-    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "c.json"))
-    submodule = "_hermes_test_muse_code.muse_adapter"
-    real = sys.modules.get(submodule)
-    fake = types.ModuleType(submodule)
-
-    def unavailable(**kwargs):
-        raise OSError("no loopback port available")
-
-    fake.start_adapter = unavailable
-    sys.modules[submodule] = fake
-    try:
-        with caplog.at_level(logging.WARNING, logger="_hermes_test_muse_code"):
-            _, registered = _load_plugin()
-    finally:
-        if real is None:
-            sys.modules.pop(submodule, None)
-        else:
-            sys.modules[submodule] = real
-    assert registered["muse-code"].base_url == "https://api.meta.ai/v1"
-    assert registered["muse-code"].runtime_base_url(
-        api_key="LLM|k", default="https://api.meta.ai/v1", env_url=""
-    ) == "https://api.meta.ai/v1"
-    assert "adapter" in caplog.text.lower()
-
-
-def test_repeated_imports_reuse_one_adapter(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "c.json"))
-    _, first = _load_plugin()
-    _, second = _load_plugin()
-    assert first["muse-code"].base_url == second["muse-code"].base_url
-
-
-def test_cache_change_refreshes_owned_env(tmp_path, monkeypatch):
-    cache = tmp_path / "cache.json"
-    cache.write_text(json.dumps({"apiKey": "LLM|first"}))
+def test_adapter_starts_only_at_first_owned_inference(tmp_path, monkeypatch):
+    cache = tmp_path / "muse-code-sub.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
-    module, _ = _load_plugin()
-    assert os.environ["MUSE_CODE_SUB_TOKEN"] == "LLM|first"
-    cache.write_text(json.dumps({"apiKey": "LLM|second"}))
-    module._ensure_subscription_key()
-    assert os.environ["MUSE_CODE_SUB_TOKEN"] == "LLM|second"
+    with patch("threading.Thread.start", side_effect=AssertionError("import started thread")):
+        module, profiles = _load_plugin()
+        module.register(None)
+    profile = profiles["muse-code"]
+    with patch.object(module, "_start_adapter") as start:
+        start.return_value.base_url = "synthetic-loopback"
+        assert profile.resolve_api_key_secret()[0] == "synthetic-runtime-key"
+        assert profile.runtime_base_url(api_key="", default="", env_url="") == module.DEFAULT_BASE_URL
+        assert profile.runtime_base_url(api_key="foreign", default="", env_url="") == module.DEFAULT_BASE_URL
+        start.assert_not_called()
+        assert profile.runtime_base_url(api_key="synthetic-runtime-key", default="", env_url="") == "synthetic-loopback"
+        start.assert_called_once()
 
 
-def test_removed_cache_clears_owned_env(tmp_path, monkeypatch):
-    cache = tmp_path / "cache.json"
-    cache.write_text(json.dumps({"apiKey": "LLM|gone"}))
+def test_adapter_bind_failure_falls_back_to_direct(tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "muse-code-sub.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
-    module, _ = _load_plugin()
-    assert os.environ["MUSE_CODE_SUB_TOKEN"] == "LLM|gone"
-    cache.unlink()
-    module._ensure_subscription_key()
-    assert "MUSE_CODE_SUB_TOKEN" not in os.environ
+    module, profiles = _load_plugin()
+    with patch.object(module, "_start_adapter", side_effect=OSError("synthetic")):
+        assert profiles["muse-code"].runtime_base_url(api_key="synthetic-runtime-key", default="", env_url="") == module.DEFAULT_BASE_URL
+    assert "adapter unavailable" in caplog.text.lower()
 
 
-def test_explicit_env_is_never_overwritten(tmp_path, monkeypatch):
-    cache = tmp_path / "cache.json"
-    cache.write_text(json.dumps({"apiKey": "LLM|cache"}))
-    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
-    module, _ = _load_plugin(env={"MUSE_CODE_SUB_TOKEN": "pinned"})
-    module._ensure_subscription_key()
-    assert os.environ["MUSE_CODE_SUB_TOKEN"] == "pinned"
-    assert module._ENV_KEY_OWNED is None
+def test_routed_profiles_never_read_launch_credentials(tmp_path, monkeypatch):
+    root, secondary = tmp_path / "launch", tmp_path / "secondary"
+    root.mkdir()
+    secondary.mkdir()
+    launch_cache = root / "muse-code-sub.json"
+    own_cache = secondary / "muse-code-sub.json"
+    launch_cache.write_text(json.dumps({"apiKey": "synthetic-launch-cache"}))
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(launch_cache))
+    _, profiles = _load_plugin(env={"MUSE_CODE_SUB_TOKEN": "synthetic-launch-env"})
+    profile = profiles["muse-code"]
+    constants = types.ModuleType("hermes_constants")
+    constants.get_hermes_home = lambda: secondary
+    constants.get_hermes_home_override = lambda: str(secondary)
+    scope = types.ModuleType("agent.secret_scope")
+    scope.serves_routed_profile = lambda: True
+    scope.current_secret_scope_home = lambda: str(secondary)
+    scoped = {}
+    scope.current_secret_scope = lambda: scoped
+    with patch.dict(sys.modules, {"hermes_constants": constants, "agent.secret_scope": scope}):
+        assert profile.resolve_api_key_secret() == ("", "muse-code-sub")
+        assert profile.prepare_pool_entry(None, "synthetic-launch-pool") == ""
+        scoped["MUSE_CODE_SUB_CREDENTIALS"] = str(launch_cache)
+        assert profile.resolve_api_key_secret()[0] == ""
+        scoped.clear()
+        own_cache.symlink_to(launch_cache)
+        assert profile.resolve_api_key_secret()[0] == ""
+        own_cache.unlink()
+        os.link(launch_cache, own_cache)
+        assert profile.resolve_api_key_secret()[0] == ""
+        own_cache.unlink()
+        own_cache.write_text(json.dumps({"apiKey": "synthetic-secondary-cache"}))
+        before = dict(os.environ)
+        assert profile.resolve_api_key_secret() == ("synthetic-secondary-cache", "muse-code-sub")
+        scoped["MUSE_CODE_SUB_TOKEN"] = "synthetic-secondary-scope"
+        assert profile.resolve_api_key_secret() == ("synthetic-secondary-scope", "MUSE_CODE_SUB_TOKEN")
+        assert dict(os.environ) == before
+        scope.current_secret_scope_home = lambda: str(root)
+        assert profile.resolve_api_key_secret()[0] == ""
+        constants.get_hermes_home = lambda: root
+        constants.get_hermes_home_override = lambda: None
+        scope.current_secret_scope_home = lambda: None
+        assert profile.resolve_api_key_secret()[0] == ""
 
 
 def test_bare_import_does_not_export_the_key(tmp_path, monkeypatch):
@@ -366,8 +337,8 @@ def test_explicit_env_wins_over_cache(tmp_path, monkeypatch):
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"apiKey": "LLM|cache"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
-    module, _ = _load_plugin(env={"MUSE_CODE_SUB_TOKEN": "pinned"})
-    module._ensure_subscription_key()
+    _, profiles = _load_plugin(env={"MUSE_CODE_SUB_TOKEN": "pinned"})
+    assert profiles["muse-code"].resolve_api_key_secret()[0] == "pinned"
     assert os.environ["MUSE_CODE_SUB_TOKEN"] == "pinned"
 
 
@@ -375,9 +346,9 @@ def test_no_secret_material_in_logs(tmp_path, monkeypatch, caplog):
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"apiKey": "LLM|sentinel-secret"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
-    module, _ = _load_plugin()
+    module, profiles = _load_plugin()
     with caplog.at_level(logging.DEBUG, logger=module.logger.name):
-        module._ensure_subscription_key()
+        profiles["muse-code"].resolve_api_key_secret()
     assert "LLM|sentinel-secret" not in caplog.text
 
 
@@ -438,7 +409,9 @@ def test_clamp_effort_semantics(tmp_path, monkeypatch):
 
 
 def test_fetch_models_admits_live_catalog_dynamically(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "c.json"))
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-catalog-key"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
     _, registered = _load_plugin()
     profile = registered["muse-code"]
     live = [
@@ -456,7 +429,6 @@ def test_fetch_models_admits_live_catalog_dynamically(tmp_path, monkeypatch):
     ):
         assert profile.fetch_models(api_key="k") == [
             "muse-spark-1.3",
-            "muse-spark-1.2-contributor",
             "muse-wonder-1.0",
             "muse-wonder-full-1.0",
             "muse-nova-9.9",

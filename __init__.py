@@ -27,6 +27,7 @@ collection, linters) the module stays importable and registers nothing.
 import json
 import logging
 import os
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +37,6 @@ CREDENTIALS_FILENAME = "muse-code-sub.json"
 # Direct upstream and fallback endpoint; the profile normally points at the
 # loopback wire adapter started by _adapter_base_url().
 DEFAULT_BASE_URL = "https://api.meta.ai/v1"
-
-# The subscription key is exported into the process environment because
-# Hermes resolves api_key providers from env_vars (providers/base.py and
-# agent/client_lifecycle.py); there is no provider callback for a raw key.
-# Only values written here are touched on refresh; an explicit user value wins.
-_ENV_KEY_OWNED: str | None = None
 
 try:
     from providers import register_provider
@@ -57,62 +52,66 @@ else:
         _start_adapter = None
 
 
-def default_credentials_path() -> str:
-    """Location of the device-login credential cache."""
-    override = os.getenv(CREDENTIALS_ENV_VAR, "").strip()
-    if override:
-        return override
-    home = ""
+def _credential_scope():
+    """The routed profile, never the gateway launch environment on a scope miss."""
     try:
-        from hermes_constants import get_hermes_home_override
-
-        home = (get_hermes_home_override() or "").strip()
-    except Exception:
-        pass
-    if not home:
-        home = os.getenv("HERMES_HOME", "").strip() or os.path.join(
-            os.path.expanduser("~"), ".hermes"
+        from hermes_constants import get_hermes_home, get_hermes_home_override
+    except ImportError:
+        return Path(os.getenv("HERMES_HOME") or Path.home() / ".hermes"), os.environ, False
+    override = get_hermes_home_override()
+    home = get_hermes_home()
+    try:
+        from agent.secret_scope import (
+            current_secret_scope, current_secret_scope_home, serves_routed_profile,
         )
-    return os.path.join(home, CREDENTIALS_FILENAME)
+    except ImportError:
+        return home, {} if override else os.environ, bool(override)
+    routed = bool(override) or serves_routed_profile()
+    bound_home = current_secret_scope_home()
+    scope = current_secret_scope()
+    if bound_home and Path(bound_home).resolve() != home.resolve():
+        return None, {}, True
+    if routed and not (override or bound_home):
+        return None, {}, True
+    if routed:
+        return home, scope if bound_home and scope is not None else {}, True
+    return home, scope if scope is not None else os.environ, False
 
 
-def read_cached_key(path: str | None = None) -> str:
-    """Return the cached subscription key, or "" when absent/unusable."""
+def default_credentials_path() -> str | None:
+    """Resolve a cache contained in the bound profile for routed execution."""
+    home, scope, routed = _credential_scope()
+    if home is None:
+        return None
+    override = str(scope.get(CREDENTIALS_ENV_VAR, "")).strip()
+    candidate = Path(override).expanduser() if override else Path(CREDENTIALS_FILENAME)
+    if not candidate.is_absolute():
+        candidate = home / candidate
+    if routed and not candidate.resolve().is_relative_to(home.resolve()):
+        return None
+    return str(candidate)
+
+
+def read_cached_key() -> str:
+    """Return the profile-owned cache key without publishing it to the environment."""
     try:
-        with open(path or default_credentials_path(), encoding="utf-8") as fh:
+        path = default_credentials_path()
+        if path is None:
+            return ""
+        with open(path, encoding="utf-8") as fh:
+            if os.fstat(fh.fileno()).st_nlink != 1:
+                return ""
             blob = json.load(fh)
-    except Exception:
+    except (OSError, ValueError, RuntimeError):
         return ""
-    if not isinstance(blob, dict):
-        return ""
-    key = blob.get("apiKey", "")
-    return key.strip() if isinstance(key, str) and key.strip() else ""
-
-
-def _ensure_subscription_key() -> None:
-    """No-op on Hermes >=0.23 where ``resolve_api_key_secret`` supplies the key.
-
-    Exporting the cached key into ``os.environ["MUSE_CODE_SUB_TOKEN"]`` causes
-    Hermes's credential pool on the launch profile to auto-seed an env entry
-    pinned to ``https://api.meta.ai/v1``, bypassing ``runtime_base_url()`` and
-    the loopback wire adapter.
-    """
-    return
+    key = blob.get("apiKey", "") if isinstance(blob, dict) else ""
+    return key.strip() if isinstance(key, str) else ""
 
 
 def _explicit_env_key() -> str:
-    """``MUSE_CODE_SUB_TOKEN`` as a user set it (``.env`` first, then the environment).
-
-    Hermes prefers ``$HERMES_HOME/.env`` over a stale shell export; use its own
-    helper so this keeps that order instead of a bare ``os.getenv``.
-    """
-    try:
-        from agent.credential_pool import get_env_prefer_dotenv
-
-        value = get_env_prefer_dotenv(ENV_VAR)
-    except Exception:  # noqa: BLE001 - hook absent on older hosts or in a stub tree
-        value = os.getenv(ENV_VAR, "")
-    return (value or "").strip()
+    _, scope, _ = _credential_scope()
+    value = str(scope.get(ENV_VAR, "")).strip()
+    return "" if value.startswith("op://") else value
 
 
 def _adapter_base_url() -> str:
@@ -139,24 +138,8 @@ def _adapter_base_url() -> str:
     return adapter.base_url
 
 
-def _refresh_base_url() -> None:
-    """Point the registered profile at the adapter, or at the fallback endpoint."""
-    base_url = _adapter_base_url()
-    if muse_code.base_url != base_url:
-        muse_code.base_url = base_url
-
-
 def register(ctx) -> None:
-    """PluginManager entry point (also required by `hermes plugins validate`).
-
-    Provider registration already happened at import; re-read the cache so
-    a login that completed after import is picked up, and retry the wire
-    adapter in case the first bind failed. Stdlib-only, so the admission probe
-    can run it in a bare interpreter.
-    """
-    if _HERMES_AVAILABLE:
-        _ensure_subscription_key()
-        _refresh_base_url()
+    """Provider registration already ran; discovery must not activate the adapter."""
 
 
 # Meta Model API (Muse) wire vocabulary, vendored from Hermes core
@@ -225,12 +208,10 @@ def _auth_handler(action, args):
         return False
     if _run_browser_login(open_browser=not getattr(args, "no_browser", False)) != 0:
         raise SystemExit("Muse Code login failed.")
-    _ensure_subscription_key()
     return True
 
 
 if _HERMES_AVAILABLE:
-    _ensure_subscription_key()
     # Intentional parity copy of the bundled `meta-ai` provider profile: the
     # wire quirks below (Responses API, reasoning_effort mapping, vision
     # limits) must stay in sync with it; do not "simplify" them away.
@@ -256,34 +237,20 @@ if _HERMES_AVAILABLE:
         def runtime_base_url(
             self, *, api_key: str, default: str, env_url: str
         ) -> str | None:
-            """Point runtime inference at the loopback wire adapter.
+            """Start the adapter only when resolving an owned inference key."""
+            owned, _ = self.resolve_api_key_secret()
+            return _adapter_base_url() if owned and api_key == owned else DEFAULT_BASE_URL
 
-            Runtime credential resolution only reads this hook, so without the
-            override ``base_url`` is never consulted: requests go straight to
-            ``api.meta.ai`` and Meta answers 403. ``register()`` keeps
-            ``self.base_url`` on the adapter, or on the direct endpoint when the
-            adapter could not bind.
-            """
-            return self.base_url or None
-
-        def resolve_api_key_secret(self) -> tuple[str, str] | None:
-            """Hand Hermes the cached key directly instead of an env side effect.
-
-            ``_ensure_subscription_key`` fills ``MUSE_CODE_SUB_TOKEN`` at import,
-            in this process only: a resolver that runs elsewhere (a plugin-host
-            profile under ``plugins.isolation: host``, or a gateway that started
-            before the login) never observes it, and then the provider reports
-            "No usable credentials". The cache file has no such scope, so read it
-            here. An explicit env value that differs from the cache stays
-            authoritative: returning None leaves that value to core's ladder.
-            """
-            cached = read_cached_key()
-            if not cached:
-                return None
+        def resolve_api_key_secret(self) -> tuple[str, str]:
+            """Own even a miss; None would fall back to Hermes' shared credential pool."""
             explicit = _explicit_env_key()
-            if explicit and explicit != cached:
-                return None
-            return cached, "muse-code-sub"
+            if explicit:
+                return explicit, ENV_VAR
+            return read_cached_key(), "muse-code-sub"
+
+        def prepare_pool_entry(self, entry, api_key: str) -> str:
+            """Reject legacy rows, including those inherited from the root pool."""
+            return ""
 
         def fetch_models(
             self,
@@ -292,9 +259,11 @@ if _HERMES_AVAILABLE:
             base_url: str | None = None,
             timeout: float = 8.0,
         ) -> list[str] | None:
-            _ensure_subscription_key()
+            owned, _ = self.resolve_api_key_secret()
+            if not owned:
+                return None
             live = super().fetch_models(
-                api_key=api_key, base_url=base_url, timeout=timeout
+                api_key=owned, base_url=DEFAULT_BASE_URL, timeout=timeout
             )
             if live is None:
                 return None
@@ -325,10 +294,8 @@ if _HERMES_AVAILABLE:
         display_name="Muse Code (subscription)",
         description="Muse chat models billed to the local Muse Code monthly login",
         signup_url="https://github.com/TheStreamCode/hermes-muse-code#login-once",
-        env_vars=(ENV_VAR,),
-        # Loopback wire adapter in front of api.meta.ai; DEFAULT_BASE_URL when
-        # the adapter could not bind and the provider runs direct.
-        base_url=_adapter_base_url(),
+        env_vars=(),  # Never auto-seed a cache/env key into Hermes' shared pool.
+        base_url=DEFAULT_BASE_URL,  # Catalog discovery does not need the wire adapter.
         auth_type="api_key",
         auth_handler=_auth_handler,
         classify_api_error=_classify_client_restriction,

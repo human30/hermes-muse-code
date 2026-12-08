@@ -218,18 +218,18 @@ def main(argv=None, *, open_browser=True):
     parser = argparse.ArgumentParser(description="Meta device-code login for muse-code")
     parser.add_argument("--cache", default=None, help="credential cache path")
     args = parser.parse_args(argv)
-    home = ""
-    try:
-        from hermes_constants import get_hermes_home_override
+    if __package__:
+        from . import default_credentials_path, _credential_scope
 
-        home = (get_hermes_home_override() or "").strip()
-    except Exception:
-        pass
-    if not home:
+        cache = default_credentials_path()
+        home, _, routed = _credential_scope()
+        if args.cache and not routed:
+            cache = args.cache
+        if not cache or home is None or (args.cache and routed):
+            parser.error("credential cache must belong to the active Hermes profile")
+    else:
         home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
-    cache = args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip() or os.path.join(
-        home, "muse-code-sub.json"
-    )
+        cache = args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip() or os.path.join(home, "muse-code-sub.json")
     try:
         device = device_authorize()
         url = device.get("verification_uri_complete") or device["verification_uri"]
