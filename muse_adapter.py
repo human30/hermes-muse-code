@@ -206,12 +206,34 @@ class AdaptedRequest:
     notes: tuple[str, ...]
 
 
-def transform_request_body(body: _JsonRecord, plan: AliasPlan | None = None) -> AdaptedRequest:
+def normalize_prompt_cache_retention(value: object) -> str | None:
+    """Validate an explicit profile ``prompt_cache_retention`` fallback.
+
+    ``None`` means no fallback is configured (the default; nothing is ever
+    injected). Anything else must be a non-empty string chosen by the profile.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ("in_memory", "24h"):
+        raise ValueError("prompt_cache_retention must be in_memory, 24h, or unset")
+    return value
+
+
+def transform_request_body(
+    body: _JsonRecord,
+    plan: AliasPlan | None = None,
+    prompt_cache_retention: str | None = None,
+) -> AdaptedRequest:
     """Apply the wire rules to one Responses/Chat request body.
 
     The input object is not mutated: a shallow copy is returned. Unknown fields
     are preserved untouched. Pass a plan from :func:`plan_tool_aliases` to reuse
     a mapping, for example the full-aliasing retry.
+
+    ``prompt_cache_retention`` is an explicit profile fallback: it is applied
+    only when the request does not carry the key at all (an explicit request
+    value, even ``null``, wins). ``store`` is never read or changed, and no
+    retention value is ever chosen by the adapter itself.
     """
     next_body: _JsonRecord = dict(body)
     notes: list[str] = []
@@ -250,6 +272,10 @@ def transform_request_body(body: _JsonRecord, plan: AliasPlan | None = None) -> 
     if "reasoning.encrypted_content" not in include:
         next_body["include"] = [*include, "reasoning.encrypted_content"]
         notes.append("include+reasoning.encrypted_content")
+
+    if prompt_cache_retention is not None and "prompt_cache_retention" not in next_body:
+        next_body["prompt_cache_retention"] = prompt_cache_retention
+        notes.append("prompt_cache_retention=profile fallback")
 
     return AdaptedRequest(body=next_body, plan=chosen, notes=tuple(notes))
 
@@ -412,6 +438,7 @@ class _AdapterConfig:
     upstream: str
     passthrough: bool
     log: Callable[[str], None] | None
+    prompt_cache_retention: str | None = None
 
 
 class _AdapterServer(http.server.ThreadingHTTPServer):
@@ -585,7 +612,9 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             else:
                 if _is_record(parsed):
                     parsed_body = parsed
-                    adapted = transform_request_body(parsed)
+                    adapted = transform_request_body(
+                        parsed, prompt_cache_retention=config.prompt_cache_retention
+                    )
                     body = json.dumps(
                         adapted.body, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")
@@ -749,10 +778,10 @@ class _AdapterState:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.active = None
+        self.active = {}
 
 
-_STATE_ATTR = "_muse_code_adapter_state_v1"
+_STATE_ATTR = "_muse_code_adapter_state_v2"
 
 
 def _adapter_state() -> _AdapterState:
@@ -771,7 +800,7 @@ class RunningAdapter:
         thread: threading.Thread,
         base_url: str,
         port: int,
-        key: tuple[str, tuple[int, ...], bool],
+        key: tuple[str, tuple[int, ...], bool, str | None],
     ) -> None:
         self._server = server
         self._thread = thread
@@ -817,8 +846,8 @@ class RunningAdapter:
         self._thread.join(timeout=10.0)
         state = _adapter_state()
         with state.lock:
-            if state.active is self:
-                state.active = None
+            if state.active.get(self._key[-1]) is self:
+                state.active.pop(self._key[-1])
 
 
 def _resolve_passthrough(passthrough: bool | None) -> bool:
@@ -833,26 +862,32 @@ def start_adapter(
     ports: Iterable[int] | None = None,
     log: Callable[[str], None] | None = None,
     passthrough: bool | None = None,
+    prompt_cache_retention: str | None = None,
 ) -> RunningAdapter:
     """Start the loopback adapter, or return the one already running.
 
     The server binds ``127.0.0.1`` only, on the first free port of ``ports``
     (default 43219-43222) and then an ephemeral port. A second call with the same
     options returns the same running adapter, so repeated imports and plugin
-    registrations never start a duplicate server; a call with different options
-    stops the previous adapter and replaces it.
+    registrations never start a duplicate server. Different retention policies
+    have separate listeners; they never replace each other.
 
     ``passthrough`` defaults to ``MUSE_CODE_ADAPTER=off``: the proxy stays in
     place, the wire rules are skipped.
+
+    ``prompt_cache_retention`` is an optional explicit profile fallback, added
+    to adapted requests that do not set the field themselves. It defaults to
+    ``None`` (nothing added); the adapter never picks a value such as ``24h``.
     """
+    resolved_retention = normalize_prompt_cache_retention(prompt_cache_retention)
     resolved_upstream = str(upstream or DEFAULT_UPSTREAM).rstrip("/") or DEFAULT_UPSTREAM
     resolved_ports = tuple(ports) if ports is not None else DEFAULT_PORTS
     resolved_passthrough = _resolve_passthrough(passthrough)
-    key = (resolved_upstream, resolved_ports, resolved_passthrough)
+    key = (resolved_upstream, resolved_ports, resolved_passthrough, resolved_retention)
 
     state = _adapter_state()
     with state.lock:
-        active = state.active
+        active = state.active.get(resolved_retention)
         if active is not None and not active.closed:
             if active._key == key:
                 return active
@@ -862,6 +897,7 @@ def start_adapter(
             upstream=resolved_upstream,
             passthrough=resolved_passthrough,
             log=log,
+            prompt_cache_retention=resolved_retention,
         )
         server: _AdapterServer | None = None
         last_error: OSError | None = None
@@ -893,7 +929,7 @@ def start_adapter(
             server.server_close()
             raise
         atexit.register(running.close)
-        state.active = running
+        state.active[resolved_retention] = running
         return running
 
 
@@ -901,6 +937,6 @@ def stop_adapter() -> None:
     """Stop the process-wide adapter, if one is running."""
     state = _adapter_state()
     with state.lock:
-        active = state.active
-    if active is not None:
+        active_adapters = tuple(state.active.values())
+    for active in active_adapters:
         active.close()

@@ -155,8 +155,20 @@ def _adapter_base_url() -> str:
     """
     if _start_adapter is None:
         return DEFAULT_BASE_URL
+    retention = None
     try:
-        adapter = _start_adapter(log=logger.debug)
+        from hermes_cli.config import load_config
+
+        settings = (load_config().get("providers") or {}).get("muse-code") or {}
+        value = settings.get("prompt_cache_retention")
+        if value in ("in_memory", "24h"):
+            retention = value
+        elif value is not None:
+            logger.warning("Ignoring unsupported Muse Code prompt_cache_retention")
+    except ImportError:
+        pass
+    try:
+        adapter = _start_adapter(log=logger.debug, prompt_cache_retention=retention)
     except Exception as error:  # noqa: BLE001 - a bind failure must not break import
         logger.warning(
             "Muse Code wire adapter unavailable (%s); using %s directly",

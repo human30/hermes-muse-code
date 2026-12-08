@@ -636,3 +636,284 @@ def test_a_busy_candidate_port_falls_through_to_the_next_one():
             running.close()
     finally:
         blocker.close()
+
+
+# -- prompt_cache_retention profile fallback --------------------------------
+
+
+def test_retention_fallback_is_off_by_default_and_never_forces_24h():
+    body = adapter.transform_request_body({"model": "m"}).body
+    assert "prompt_cache_retention" not in body
+    assert "store" not in body
+    assert adapter.start_adapter.__kwdefaults__["prompt_cache_retention"] is None
+
+
+def test_retention_fallback_applies_only_when_the_request_omits_the_key():
+    adapted = adapter.transform_request_body({"model": "m"}, prompt_cache_retention="in_memory")
+    assert adapted.body["prompt_cache_retention"] == "in_memory"
+    assert "prompt_cache_retention=profile fallback" in adapted.notes
+    explicit = adapter.transform_request_body(
+        {"prompt_cache_retention": "24h"}, prompt_cache_retention="in_memory"
+    ).body
+    assert explicit["prompt_cache_retention"] == "24h"
+    null = adapter.transform_request_body(
+        {"prompt_cache_retention": None}, prompt_cache_retention="in_memory"
+    ).body
+    assert null["prompt_cache_retention"] is None
+
+
+@pytest.mark.parametrize("store", [False, True])
+def test_retention_fallback_preserves_store(store):
+    body = adapter.transform_request_body(
+        {"store": store}, prompt_cache_retention="in_memory"
+    ).body
+    assert body["store"] is store
+
+
+@pytest.mark.parametrize("bad", ["", "  ", 24, ["24h"]])
+def test_retention_fallback_rejects_invalid_values(bad):
+    with pytest.raises(ValueError):
+        adapter.start_adapter(ports=(0,), prompt_cache_retention=bad)
+
+
+def test_proxy_applies_the_profile_fallback_and_keeps_request_override_and_store():
+    upstream = _FakeUpstream(lambda record, handler: _send_json(handler, {"output": []}))
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), prompt_cache_retention="in_memory"
+    )
+    try:
+        _post(running.base_url + "/responses", {"store": False}).read()
+        _post(
+            running.base_url + "/responses",
+            {"store": False, "prompt_cache_retention": "24h"},
+        ).read()
+        _post(running.base_url + "/responses", {"stream": False, "store": True}).read()
+        # Unadapted paths are relayed untouched.
+        _post(running.base_url + "/embeddings", {"input": "x"}).read()
+    finally:
+        running.close()
+        upstream.close()
+    sent = [json.loads(r["body"]) for r in upstream.requests]
+    assert sent[0]["prompt_cache_retention"] == "in_memory" and sent[0]["store"] is False
+    assert sent[1]["prompt_cache_retention"] == "24h" and sent[1]["store"] is False
+    assert sent[2]["prompt_cache_retention"] == "in_memory" and sent[2]["store"] is True
+    assert "prompt_cache_retention" not in sent[3]
+
+
+def test_proxy_adds_no_retention_without_a_profile_setting_and_passthrough_skips_it():
+    upstream = _FakeUpstream(lambda record, handler: _send_json(handler, {"output": []}))
+    plain = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        _post(plain.base_url + "/responses", {"store": False}).read()
+    finally:
+        plain.close()
+    off = adapter.start_adapter(
+        upstream=upstream.origin,
+        ports=(0,),
+        passthrough=True,
+        prompt_cache_retention="in_memory",
+    )
+    try:
+        _post(off.base_url + "/responses", {"store": False}).read()
+    finally:
+        off.close()
+        upstream.close()
+    assert all("prompt_cache_retention" not in json.loads(r["body"]) for r in upstream.requests)
+
+
+def test_retention_settings_use_independent_running_adapters():
+    first = adapter.start_adapter(ports=(0,), prompt_cache_retention="in_memory")
+    assert adapter.start_adapter(ports=(0,), prompt_cache_retention="in_memory") is first
+    second = adapter.start_adapter(ports=(0,))
+    try:
+        assert second is not first and not first.closed
+    finally:
+        second.close()
+
+
+# -- termination contract (synthetic localhost upstream) ----------------------
+
+
+def _event_bytes(event):
+    return f"event: {event['type']}\ndata: {json.dumps(event, separators=(',', ':'), ensure_ascii=False)}\n\n".encode()
+
+
+def _stream_through_proxy(chunks, *, trailing=None, payload=None):
+    """Serve ``chunks`` then close; return (status, bytes) as the consumer sees them."""
+
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        for chunk in chunks:
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with _post(
+            running.base_url + "/responses",
+            payload or {"stream": True, "tools": [tool("bash")]},
+        ) as response:
+            return response.status, response.read()
+    finally:
+        running.close()
+        upstream.close()
+
+
+def _events_of(raw):
+    out = []
+    for line in raw.decode().splitlines():
+        if line.startswith("data:"):
+            out.append(json.loads(line[5:]))
+    return out
+
+
+def test_eof_mid_text_is_relayed_as_is_without_a_synthetic_completion():
+    chunks = [
+        _event_bytes({"type": "response.created", "response": {"output": []}}),
+        _event_bytes({"type": "response.output_text.delta", "delta": "안녕"}),
+        b'event: response.output_text.delta\ndata: {"type":"response.output_text.del',
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    assert status == 200
+    assert raw == b"".join(chunks)
+    text = raw.decode()
+    assert "response.completed" not in text and "response.incomplete" not in text
+    assert "response.failed" not in text and "[DONE]" not in text
+
+
+def test_eof_mid_tool_arguments_keeps_the_restored_name_and_never_completes_the_call():
+    chunks = [
+        _event_bytes(
+            {
+                "type": "response.output_item.added",
+                "item": {"type": "function_call", "id": "fc_1", "name": "client_bash", "arguments": ""},
+            }
+        ),
+        _event_bytes(
+            {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"comm'}
+        ),
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    events = _events_of(raw)
+    assert status == 200
+    assert [e["type"] for e in events] == [
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+    ]
+    assert events[0]["item"]["name"] == "bash"
+    assert b"client_bash" not in raw
+    assert b"output_item.done" not in raw and b"arguments.done" not in raw
+    assert b"response.completed" not in raw
+
+
+def test_an_sse_error_inside_http_200_is_relayed_verbatim_and_status_stays_200():
+    error = {
+        "type": "error",
+        "code": "server_error",
+        "message": "synthetic upstream failure",
+    }
+    failed = {"type": "response.failed", "response": {"status": "failed", "error": error}}
+    chunks = [
+        _event_bytes({"type": "response.created", "response": {"output": []}}),
+        _event_bytes(error),
+        _event_bytes(failed),
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    assert status == 200
+    assert raw == b"".join(chunks)
+    assert [e["type"] for e in _events_of(raw)] == [
+        "response.created",
+        "error",
+        "response.failed",
+    ]
+
+
+def test_a_response_incomplete_terminal_is_relayed_without_becoming_completed():
+    incomplete = {
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [],
+        },
+    }
+    chunks = [
+        _event_bytes({"type": "response.output_text.delta", "delta": "partial"}),
+        _event_bytes(incomplete),
+    ]
+    status, raw = _stream_through_proxy(chunks)
+    events = _events_of(raw)
+    assert status == 200
+    assert events[-1] == incomplete
+    assert all(e["type"] != "response.completed" for e in events)
+
+
+def test_upstream_short_content_length_ends_the_stream_without_fabricated_events():
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", "100000")
+        handler.end_headers()
+        handler.wfile.write(_event_bytes({"type": "response.output_text.delta", "delta": "x"}))
+        handler.wfile.flush()
+
+    upstream = _FakeUpstream(respond)
+    log_lines = []
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), log=log_lines.append
+    )
+    try:
+        with _post(running.base_url + "/responses", {"stream": True}) as response:
+            raw = response.read()
+    finally:
+        running.close()
+        upstream.close()
+    assert b"response.output_text.delta" in raw
+    for forbidden in (b"response.completed", b"response.failed", b"[DONE]"):
+        assert forbidden not in raw
+
+
+def test_consumer_cancel_closes_the_upstream_stream_and_keeps_the_server_alive():
+    closed = threading.Event()
+    release = threading.Event()
+
+    def respond(record, handler):
+        if record["path"].endswith("/models"):
+            _send_json(handler, {"data": []})
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        try:
+            handler.wfile.write(_event_bytes({"type": "response.output_text.delta", "delta": "a"}))
+            handler.wfile.flush()
+            deadline = 15
+            while deadline > 0 and not release.is_set():
+                # Keep writing; a closed proxy-to-upstream socket surfaces as an error.
+                handler.wfile.write(b": keepalive\n\n")
+                handler.wfile.flush()
+                release.wait(timeout=0.05)
+                deadline -= 0.05
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            closed.set()
+
+    upstream = _FakeUpstream(respond)
+    log_lines = []
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), log=log_lines.append
+    )
+    try:
+        response = _post(running.base_url + "/responses", {"stream": True})
+        assert b"response.output_text.delta" in response.readline()
+        response.close()  # consumer cancel
+        assert closed.wait(timeout=10), "upstream was not released after consumer cancel"
+        with urllib.request.urlopen(running.base_url + "/models", timeout=10) as health:
+            assert health.status == 200
+    finally:
+        release.set()
+        running.close()
+        upstream.close()
+    assert not any("Authorization" in line or "sentinel" in line for line in log_lines)
