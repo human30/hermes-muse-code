@@ -29,6 +29,8 @@ import logging
 import os
 from pathlib import Path
 
+from .cache_path import resolve_cache_path
+
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "MUSE_CODE_SUB_TOKEN"
@@ -78,18 +80,11 @@ def _credential_scope():
     return home, scope if scope is not None else os.environ, False
 
 
-def default_credentials_path() -> str | None:
+def default_credentials_path(explicit=None) -> str | None:
     """Resolve a cache contained in the bound profile for routed execution."""
     home, scope, routed = _credential_scope()
-    if home is None:
-        return None
-    override = str(scope.get(CREDENTIALS_ENV_VAR, "")).strip()
-    candidate = Path(override).expanduser() if override else Path(CREDENTIALS_FILENAME)
-    if not candidate.is_absolute():
-        candidate = home / candidate
-    if routed and not candidate.resolve().is_relative_to(home.resolve()):
-        return None
-    return str(candidate)
+    override = explicit or str(scope.get(CREDENTIALS_ENV_VAR, "")).strip()
+    return resolve_cache_path(home, override, confined=routed)
 
 
 def read_cached_key() -> str:

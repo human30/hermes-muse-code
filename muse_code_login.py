@@ -221,15 +221,16 @@ def main(argv=None, *, open_browser=True):
     if __package__:
         from . import default_credentials_path, _credential_scope
 
-        cache = default_credentials_path()
+        cache = default_credentials_path(args.cache)
         home, _, routed = _credential_scope()
-        if args.cache and not routed:
-            cache = args.cache
-        if not cache or home is None or (args.cache and routed):
-            parser.error("credential cache must belong to the active Hermes profile")
     else:
+        from cache_path import resolve_cache_path
+
         home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
-        cache = args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip() or os.path.join(home, "muse-code-sub.json")
+        routed = False
+        cache = resolve_cache_path(home, args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip())
+    if not cache or home is None:
+        parser.error("credential cache must belong to the active Hermes profile")
     try:
         device = device_authorize()
         url = device.get("verification_uri_complete") or device["verification_uri"]

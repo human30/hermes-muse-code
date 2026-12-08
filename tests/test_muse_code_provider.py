@@ -475,7 +475,8 @@ def test_importable_without_hermes_runtime(tmp_path, monkeypatch):
         "_hermes_test_muse_code_bare", PLUGIN_FILE
     )
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with patch.dict(sys.modules, {spec.name: module}):
+        spec.loader.exec_module(module)
     assert module._HERMES_AVAILABLE is False
     assert module.read_cached_key() == ""
 
