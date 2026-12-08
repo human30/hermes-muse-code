@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import http.client
 import http.server
 import json
 import os
@@ -470,6 +471,19 @@ def _log(config: _AdapterConfig, message: str) -> None:
         pass
 
 
+def _responses_terminal_frame(lines: list[str]) -> bool:
+    data = [line[5:].lstrip().rstrip("\r") for line in lines if line.startswith("data:")]
+    if not data:
+        return False
+    try:
+        event = json.loads("\n".join(data))
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("type") in (
+        "response.completed", "response.incomplete", "response.failed", "error",
+    )
+
+
 class _AdapterHandler(http.server.BaseHTTPRequestHandler):
     """One proxied request: adapt the request, relay the answer, restore names."""
 
@@ -685,7 +699,10 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                     f"muse-code adapter: {method} {pathname} {status} | {', '.join(notes)}",
                 )
             if "text/event-stream" in content_type:
-                self._relay_event_stream(upstream, int(status), headers, reverse)
+                self._relay_event_stream(
+                    upstream, int(status), headers, reverse,
+                    require_terminal=200 <= int(status) < 300 and pathname.rstrip("/").endswith("/responses"),
+                )
             else:
                 self._relay_payload(
                     upstream, int(status), headers, reverse, content_type, refusal_probe
@@ -702,14 +719,23 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         status: int,
         headers: Any,
         reverse: Mapping[str, str],
+        *,
+        require_terminal: bool,
     ) -> None:
         self._send_upstream_headers(status, headers)
         restorer = SseRestorer(reverse)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         buffer = ""
+        frame: list[str] = []
+        terminal = False
         read1 = getattr(upstream, "read1", None)
         while True:
-            chunk = read1(65536) if read1 else upstream.readline()
+            try:
+                chunk = read1(65536) if read1 else upstream.readline()
+            except (OSError, http.client.IncompleteRead):
+                if not require_terminal:
+                    raise
+                break
             if not chunk:
                 break
             buffer += decoder.decode(chunk)
@@ -718,11 +744,27 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 if index < 0:
                     break
                 line, buffer = buffer[:index], buffer[index + 1 :]
-                self.wfile.write((restorer.feed(line) + "\n").encode("utf-8"))
+                if not require_terminal:
+                    self.wfile.write((restorer.feed(line) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                elif not line.rstrip("\r"):
+                    terminal |= _responses_terminal_frame(frame)
+                    self.wfile.write(("\n".join((*frame, line)) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                    frame.clear()
+                else:
+                    frame.append(restorer.feed(line))
+        if not require_terminal:
+            buffer += decoder.decode(b"", True)
+            if buffer:
+                self.wfile.write(restorer.feed(buffer).encode("utf-8"))
                 self.wfile.flush()
-        buffer += decoder.decode(b"", True)
-        if buffer:
-            self.wfile.write(restorer.feed(buffer).encode("utf-8"))
+        elif not terminal:
+            # Never relay an unfinished event ahead of the error: invalid JSON or a
+            # missing blank line could mask the failure in the consumer.
+            payload = {"type": "error", "code": "upstream_stream_truncated",
+                       "message": "Upstream Responses stream ended before a terminal event.", "param": None}
+            self.wfile.write(("event: error\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n").encode("utf-8"))
             self.wfile.flush()
 
     def _relay_payload(

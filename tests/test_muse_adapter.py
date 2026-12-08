@@ -770,7 +770,7 @@ def _events_of(raw):
     return out
 
 
-def test_eof_mid_text_is_relayed_as_is_without_a_synthetic_completion():
+def test_eof_mid_text_emits_error_without_a_synthetic_completion():
     chunks = [
         _event_bytes({"type": "response.created", "response": {"output": []}}),
         _event_bytes({"type": "response.output_text.delta", "delta": "안녕"}),
@@ -778,7 +778,8 @@ def test_eof_mid_text_is_relayed_as_is_without_a_synthetic_completion():
     ]
     status, raw = _stream_through_proxy(chunks)
     assert status == 200
-    assert raw == b"".join(chunks)
+    assert raw.startswith(b"".join(chunks[:2]))
+    assert _events_of(raw)[-1]["code"] == "upstream_stream_truncated"
     text = raw.decode()
     assert "response.completed" not in text and "response.incomplete" not in text
     assert "response.failed" not in text and "[DONE]" not in text
@@ -802,6 +803,7 @@ def test_eof_mid_tool_arguments_keeps_the_restored_name_and_never_completes_the_
     assert [e["type"] for e in events] == [
         "response.output_item.added",
         "response.function_call_arguments.delta",
+        "error",
     ]
     assert events[0]["item"]["name"] == "bash"
     assert b"client_bash" not in raw
@@ -851,7 +853,7 @@ def test_a_response_incomplete_terminal_is_relayed_without_becoming_completed():
     assert all(e["type"] != "response.completed" for e in events)
 
 
-def test_upstream_short_content_length_ends_the_stream_without_fabricated_events():
+def test_upstream_short_content_length_emits_an_explicit_error():
     def respond(_record, handler):
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream")
