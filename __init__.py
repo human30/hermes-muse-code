@@ -174,6 +174,11 @@ def _adapter_base_url() -> str:
     imports and registrations reuse the same server. If no loopback port can be
     bound, keep the direct endpoint (the pre-0.6 behavior) and warn: only the
     exception type is logged, never credentials or payloads.
+
+    Called lazily, never at import: a short-lived process that only loads the
+    plugin (the admission probe, ``hermes plugins validate``, a linter) must not
+    bind a loopback port. Each process owns its adapter on the first free port,
+    so an adapter left behind by another process is never adopted as this one's.
     """
     if _start_adapter is None:
         return DEFAULT_BASE_URL
@@ -190,7 +195,9 @@ def _adapter_base_url() -> str:
     except ImportError:
         pass
     try:
-        adapter = _start_adapter(log=logger.debug, prompt_cache_retention=retention)
+        adapter = _start_adapter(
+            log=logger.debug, error_log=logger.warning, prompt_cache_retention=retention
+        )
     except Exception as error:  # noqa: BLE001 - a bind failure must not break import
         logger.warning(
             "Muse Code wire adapter unavailable (%s); using %s directly",

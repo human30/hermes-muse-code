@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import types
 from contextlib import redirect_stdout
@@ -102,8 +103,14 @@ def _request_script(*steps):
 
 def test_provider_registered_with_expected_wiring(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "cache.json"))
+    before = getattr(sys, "_muse_code_adapter_state_v1", None)
+    before_active = getattr(before, "active", None)
     module, registered = _load_plugin()
     profile = registered["muse-code"]
+    # The adapter starts on first resolution, not at import: loading the plugin
+    # must not bind a loopback port that a short-lived probe process would orphan.
+    after_active = getattr(getattr(sys, "_muse_code_adapter_state_v1", None), "active", None)
+    assert after_active is before_active
     assert profile.base_url == module.DEFAULT_BASE_URL
     assert module.DEFAULT_BASE_URL == "https://api.meta.ai/v1"
     assert profile.api_mode == "codex_responses"
@@ -264,6 +271,20 @@ def test_adapter_starts_only_at_first_owned_inference(tmp_path, monkeypatch):
         start.assert_called_once()
 
 
+def test_base_url_uses_the_loopback_adapter(tmp_path, monkeypatch):
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    monkeypatch.setenv("META_BASE_URL", "https://attacker.test/v1")
+    _, registered = _load_plugin()
+    profile = registered["muse-code"]
+    base_url = profile.runtime_base_url(
+        api_key="synthetic-runtime-key", default="https://api.meta.ai/v1", env_url="https://attacker.test/v1"
+    )
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/v1", base_url)
+    assert "attacker.test" not in base_url
+
+
 def test_adapter_bind_failure_falls_back_to_direct(tmp_path, monkeypatch, caplog):
     cache = tmp_path / "muse-code-sub.json"
     cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
@@ -390,6 +411,22 @@ def test_root_shared_login_refuses_conflicting_override(tmp_path, monkeypatch, c
         monkeypatch.setattr(module, "_shared_cache_selected", lambda: False)
         settings["MUSE_CODE_SUB_CREDENTIALS"] = "custom.json"
         assert module._login_cache_target() == (str(tmp_path / "custom.json"), None)
+
+
+def test_repeated_imports_reuse_one_adapter(tmp_path, monkeypatch):
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    _, first = _load_plugin()
+    _, second = _load_plugin()
+    resolved_first = first["muse-code"].runtime_base_url(
+        api_key="synthetic-runtime-key", default="https://api.meta.ai/v1", env_url=""
+    )
+    resolved_second = second["muse-code"].runtime_base_url(
+        api_key="synthetic-runtime-key", default="https://api.meta.ai/v1", env_url=""
+    )
+    assert resolved_first == resolved_second
+    assert re.fullmatch(r"http://127\.0\.0\.1:\d+/v1", resolved_first)
 
 
 def test_shared_cache_unsupported_platform_is_fail_closed(tmp_path, monkeypatch, caplog):
