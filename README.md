@@ -90,6 +90,10 @@ the fixed root `muse-code-sub.json` only; arbitrary paths, symlinks, hard links,
 group/other permissions are not accepted. Without this setting the profile-local policy is
 unchanged. Renew a shared login in the root profile only; never mount the credential into a tool sandbox.
 
+For Ember 1.1 on Hermes versions whose Responses transport defaults to `medium`, select
+`max` explicitly if you want Meta's published default. The plugin declares the supported
+efforts, but that transport chooses its own default before the request is sent.
+
 Select the `muse-code` provider in `hermes model` or via `--provider muse-code`. The
 inference uses the loopback adapter's `/v1` origin (`http://127.0.0.1:<port>/v1`), started on demand,
 forwarding to `https://api.meta.ai/v1`; there is no endpoint override (`META_BASE_URL` is
