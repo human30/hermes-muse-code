@@ -329,6 +329,35 @@ def _post(url, payload, headers=None):
     return urllib.request.urlopen(request, timeout=10)
 
 
+def test_first_sse_event_arrives_before_upstream_finishes():
+    sentinel = 'data: {"delta":"한"}\n\n'.encode()
+    release = threading.Event()
+
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        split = sentinel.index("한".encode()) + 1
+        handler.wfile.write(sentinel[:split])
+        handler.wfile.flush()
+        handler.wfile.write(sentinel[split:])
+        handler.wfile.flush()
+        release.wait(timeout=15)
+
+    upstream = _FakeUpstream(respond)
+    running = None
+    try:
+        running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+        with _post(running.base_url + "/responses", {"stream": True}) as response:
+            assert json.loads(response.readline().decode().split(":", 1)[1]) == {"delta": "한"}
+            assert not release.is_set()
+    finally:
+        release.set()
+        if running is not None:
+            running.close()
+        upstream.close()
+
+
 def test_proxy_rewrites_the_request_and_restores_the_streamed_answer():
     events = [
         {"type": "response.created", "response": {"tools": [], "output": []}},

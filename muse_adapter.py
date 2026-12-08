@@ -678,8 +678,9 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         restorer = SseRestorer(reverse)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         buffer = ""
+        read1 = getattr(upstream, "read1", None)
         while True:
-            chunk = upstream.read(65536)
+            chunk = read1(65536) if read1 else upstream.readline()
             if not chunk:
                 break
             buffer += decoder.decode(chunk)
