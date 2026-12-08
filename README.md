@@ -73,7 +73,7 @@ rate-limited and the plugin never re-mints on its own.
 
 ## Requirements
 
-- Hermes Agent `>= 0.23.0` with model-provider plugin discovery.
+- Hermes Agent `>= 0.23.6` with model-provider discovery and child secret filtering.
 - Python 3.11 or newer for the stdlib-only one-time login script.
 - An active Muse Code subscription on the Meta account used at login.
 
@@ -90,6 +90,9 @@ to `root-device-cache` in each authorized profile. This replaces local credentia
 the fixed root `muse-code-sub.json` only; arbitrary paths, symlinks, hard links, and files with
 group/other permissions are not accepted. Without this setting the profile-local policy is
 unchanged. Renew a shared login in the root profile only; never mount the credential into a tool sandbox.
+
+`providers.muse-code.prompt_cache_retention` can optionally be `in_memory` or `24h`.
+The loopback adapter does not choose a policy when unset, and a per-request value overrides the profile setting.
 
 For Ember 1.1 on Hermes versions whose Responses transport defaults to `medium`, select
 `max` explicitly if you want Meta's published default. The plugin declares the supported

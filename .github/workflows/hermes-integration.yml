@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: NousResearch/hermes-agent
+          # Matrix refs above are fixed commits, not untrusted event data.
           ref: ${{ matrix.ref }}
           path: hermes-host
           persist-credentials: false
@@ -40,7 +41,7 @@ jobs:
       - run: |
           uv sync --project hermes-host --locked --python 3.14 --no-install-project
           uv pip install --python hermes-host/.venv/bin/python pytest==9.1.1
-      - run: hermes-host/.venv/bin/python -m pytest -q tests/test_installed_hermes.py
+      - run: hermes-host/.venv/bin/python -m pytest -q tests/test_installed_hermes.py tests/test_picker_contract.py
         env:
           HERMES_REQUIRE_INSTALLED: '1'
           HERMES_EXPECTED_SHA: ${{ matrix.ref }}
