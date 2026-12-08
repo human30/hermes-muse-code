@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import ssl
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,6 +74,87 @@ def test_success_roundtrip(login, server):
     httpd = server(lambda h: _json_reply(h, {"ok": 1}))
     body, status = login._post_form(_url(httpd), {"a": "b"})
     assert (body, status) == ({"ok": 1}, 200)
+
+
+def test_http_proxy_and_no_proxy_bypass(login, server, monkeypatch):
+    origin = server(lambda h: _json_reply(h, {"path": "direct"}))
+    proxy = server(lambda h: _json_reply(h, {"path": "proxy"}))
+    monkeypatch.setenv("HTTP_PROXY", _url(proxy, ""))
+    assert login._post_form(_url(origin), {}) == ({"path": "proxy"}, 200)
+    assert proxy.hits == [_url(origin)] and origin.hits == []
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    assert login._post_form(_url(origin), {}) == ({"path": "direct"}, 200)
+    assert proxy.hits == [_url(origin)] and origin.hits == ["/x"]
+
+
+def test_https_proxy_connect_keeps_application_data_inside_tls(login, tmp_path, monkeypatch):
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=auth.test", "-addext", "subjectAltName=DNS:auth.test",
+        "-keyout", str(key), "-out", str(cert),
+    ], check=True, capture_output=True, timeout=15)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    monkeypatch.setenv("SSL_CERT_FILE", str(cert))
+    observed = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            observed.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            with context.wrap_socket(self.connection, server_side=True) as tls:
+                with tls.makefile("rb") as reader:
+                    data = []
+                    while line := reader.readline():
+                        if line == b"\r\n":
+                            break
+                        data.append(line.lower())
+                    headers = b"".join(data)
+                    observed.append((b"proxy-authorization:" in headers, b"authorization: bearer synthetic" in headers))
+                    reader.read(2)  # the synthetic JSON body is {}
+                    tls.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}')
+
+        def log_message(self, format, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.setenv("HTTPS_PROXY", _url(proxy, ""))
+            assert login._post_json("https://auth.test/x", {}, "synthetic") == ({}, 200)
+            assert observed == [("auth.test:443", None), (False, True)]
+        finally:
+            proxy.shutdown()
+            worker.join(timeout=2)
+
+
+def test_stalled_connect_obeys_deadline_and_releases_proxy_socket(login, monkeypatch):
+    seen = threading.Event()
+    closed = threading.Event()
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            seen.set()
+            self.connection.settimeout(3)
+            if self.connection.recv(1) == b"":
+                closed.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        worker = threading.Thread(target=proxy.serve_forever, daemon=True)
+        worker.start()
+        try:
+            monkeypatch.setenv("HTTPS_PROXY", _url(proxy, ""))
+            monkeypatch.setattr(login, "REQUEST_TIMEOUT_SECS", 0.4)
+            with pytest.raises(login.LoginTimeout):
+                login._post_form("https://auth.test/x", {})
+            assert seen.is_set()
+            assert closed.wait(1)
+        finally:
+            proxy.shutdown()
+            worker.join(timeout=2)
 
 
 def test_refuses_non_https_remote(login):

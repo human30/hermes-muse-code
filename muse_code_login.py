@@ -8,6 +8,7 @@ The flow parameters are compatible with the published behavior of oh-my-pi
 """
 
 import argparse
+import base64
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 
 CLIENT_ID = "1031625952748946"
@@ -120,9 +122,49 @@ def _connect_in_budget(conn, budget):
             raise errors[0]
     except BaseException:
         abandoned.set()
+        # An HTTP CONNECT may be reading proxy headers through a socket file;
+        # close alone cannot wake it while that file still has a reference.
+        sock = conn.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if connected.is_set():
             conn.close()
         raise
+
+
+def _connection(parts: urllib.parse.SplitResult, budget):
+    host = parts.hostname or ""
+    if parts.scheme == "https" and host:
+        conn_cls = http.client.HTTPSConnection
+    elif parts.scheme == "http" and _is_loopback(host):
+        conn_cls = http.client.HTTPConnection
+    else:
+        raise LoginError("refusing non-https authentication URL")
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    timeout = max(0.01, budget.remaining())
+    proxies = urllib.request.getproxies_environment()
+    proxy_url = proxies.get(parts.scheme)
+    if not proxy_url or urllib.request.proxy_bypass(parts.netloc):
+        return conn_cls(host, parts.port, timeout=timeout), path, {}
+
+    proxy = urllib.parse.urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
+    if proxy.scheme != "http" or not proxy.hostname or proxy.path not in ("", "/") or proxy.query or proxy.fragment:
+        raise LoginError("unsupported authentication proxy; use an HTTP proxy with CONNECT for HTTPS")
+    proxy_headers = {}
+    if proxy.username is not None:
+        user = urllib.parse.unquote(proxy.username)
+        password = urllib.parse.unquote(proxy.password or "")
+        encoded = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+        proxy_headers["Proxy-Authorization"] = f"Basic {encoded}"
+    conn = conn_cls(proxy.hostname, proxy.port or 80, timeout=timeout)
+    if parts.scheme == "https":
+        conn.set_tunnel(host, parts.port or 443, headers=proxy_headers)
+        return conn, path, {}
+    # HTTP origins are permitted only for local test peers.
+    return conn, urllib.parse.urlunsplit(parts._replace(fragment="")), {"Host": parts.netloc, **proxy_headers}
 
 
 def _request(url, data, headers, parent, *, lenient):
@@ -135,15 +177,10 @@ def _request(url, data, headers, parent, *, lenient):
     budget = _Budget(REQUEST_TIMEOUT_SECS, parent=parent)
     budget.check()
     parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ""
-    if parts.scheme == "https":
-        conn_cls = http.client.HTTPSConnection
-    elif parts.scheme == "http" and _is_loopback(host):
-        conn_cls = http.client.HTTPConnection
-    else:
-        raise LoginError("refusing non-https authentication URL")
-    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-    conn = conn_cls(host, parts.port, timeout=max(0.01, budget.remaining()))
+    try:
+        conn, path, proxy_headers = _connection(parts, budget)
+    except ValueError:
+        raise LoginError("invalid authentication proxy or endpoint configuration") from None
     done = threading.Event()
     fired = []
     held = []  # http.client drops conn.sock once a response owns it
@@ -151,11 +188,12 @@ def _request(url, data, headers, parent, *, lenient):
         target=_watchdog, args=(held, budget, done, fired), daemon=True,
     )
     watcher.start()
+    response = None
     try:
         _connect_in_budget(conn, budget)
         held.append(conn.sock)
         budget.check()
-        conn.request("POST", path, body=data, headers=headers)
+        conn.request("POST", path, body=data, headers={**headers, **proxy_headers})
         response = conn.getresponse()
         status = response.status
         if 300 <= status < 400:
@@ -192,6 +230,8 @@ def _request(url, data, headers, parent, *, lenient):
         raise LoginError(f"request to {url} failed: {type(exc).__name__}") from None
     finally:
         done.set()
+        if response is not None:
+            response.close()
         conn.close()
         watcher.join(1)
 
