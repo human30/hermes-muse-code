@@ -1,0 +1,48 @@
+name: Hermes integration
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hermes-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The installed version and minimum supported version are the same pin.
+          - host: minimum-and-installed-v0.23.6
+            ref: a6d60eda2aa6d0bf59189a79647ca8e35600a141
+            unset: medium
+          - host: recent
+            ref: d1a615bcb88594c1f638f8056538521fc89826f3
+            unset: medium
+    name: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.ref }}
+          path: hermes-host
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.14'
+      - run: python -m pip install uv==0.12.13
+      - run: |
+          uv sync --project hermes-host --locked --python 3.14 --no-install-project
+          uv pip install --python hermes-host/.venv/bin/python pytest==9.1.1
+      - run: hermes-host/.venv/bin/python -m pytest -q tests/test_installed_hermes.py
+        env:
+          HERMES_REQUIRE_INSTALLED: '1'
+          HERMES_EXPECTED_SHA: ${{ matrix.ref }}
+          HERMES_EXPECTED_UNSET: ${{ matrix.unset }}
+          HERMES_TEST_SOURCE: ${{ github.workspace }}/hermes-host
