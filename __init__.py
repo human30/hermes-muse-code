@@ -30,7 +30,10 @@ import os
 import stat
 from pathlib import Path
 
-from .cache_path import resolve_cache_path
+if __package__:
+    from .cache_path import resolve_cache_path
+else:
+    from cache_path import resolve_cache_path
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +110,9 @@ def _shared_cache_selected() -> bool:
 def _read_root_device_cache(home: Path) -> str:
     from hermes_constants import get_default_hermes_root
 
+    if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK") and hasattr(os, "geteuid")):
+        logger.warning("Muse Code shared cache is unsupported on this platform: cannot verify ownership and safe file access")
+        return ""
     path = get_default_hermes_root(home=home) / CREDENTIALS_FILENAME
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as fh:
@@ -231,6 +237,14 @@ def _run_browser_login(*, open_browser=True):
 def _auth_handler(action, args):
     if action != "add":
         return False
+    home, _, _ = _credential_scope()
+    if home is None:
+        raise SystemExit("Muse Code login requires a bound Hermes profile.")
+    if _shared_cache_selected():
+        from hermes_constants import get_default_hermes_root
+
+        if home.resolve() != get_default_hermes_root(home=home).resolve():
+            raise SystemExit("Renew the shared Muse Code login in the root Hermes profile.")
     if _run_browser_login(open_browser=not getattr(args, "no_browser", False)) != 0:
         raise SystemExit("Muse Code login failed.")
     return True

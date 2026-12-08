@@ -362,6 +362,32 @@ def test_shared_root_cache_requires_profile_opt_in(tmp_path, monkeypatch):
         assert os.environ == before
 
 
+def test_shared_secondary_login_stops_before_browser(tmp_path, monkeypatch):
+    module, profiles = _load_plugin()
+    home = tmp_path / "profiles" / "secondary"
+    monkeypatch.setattr(module, "_credential_scope", lambda: (home, {}, True))
+    monkeypatch.setattr(module, "_shared_cache_selected", lambda: True)
+    constants = types.ModuleType("hermes_constants")
+    setattr(constants, "get_default_hermes_root", lambda **_: tmp_path)
+    with patch.dict(sys.modules, {"hermes_constants": constants}), patch.object(module, "_run_browser_login") as browser:
+        with pytest.raises(SystemExit, match="root Hermes profile"):
+            profiles["muse-code"].auth_handler("add", None)
+        browser.assert_not_called()
+
+
+def test_shared_cache_unsupported_platform_is_fail_closed(tmp_path, monkeypatch, caplog):
+    module, profiles = _load_plugin()
+    monkeypatch.setattr(module, "_credential_scope", lambda: (tmp_path, {}, False))
+    monkeypatch.setattr(module, "_shared_cache_selected", lambda: True)
+    constants = types.ModuleType("hermes_constants")
+    setattr(constants, "get_default_hermes_root", lambda **_: tmp_path)
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    with patch.dict(sys.modules, {"hermes_constants": constants}), patch.object(os, "open") as opened:
+        assert profiles["muse-code"].resolve_api_key_secret() == ("", "muse-code-root-device-cache")
+        opened.assert_not_called()
+    assert "shared cache is unsupported" in caplog.text
+
+
 def test_bare_import_does_not_export_the_key(tmp_path, monkeypatch):
     cache = tmp_path / "cache.json"
     cache.write_text(json.dumps({"apiKey": "LLM|bare"}))

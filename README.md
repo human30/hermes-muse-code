@@ -19,6 +19,7 @@ subscription requests from clients other than Muse Code.
 
 ```powershell
 hermes plugins install https://github.com/human30/hermes-muse-code.git --ref <reviewed-full-commit-sha> --no-enable
+hermes plugins enable muse-code-subscription
 ```
 
 Hermes loads the provider from `$HERMES_HOME/plugins/muse-code-subscription`; restart long-lived
