@@ -133,6 +133,10 @@ def test_ember_11_fallback_has_context_and_reasoning_metadata(tmp_path, monkeypa
         assert profile.build_api_kwargs_extras(model=model, reasoning_config={"effort": effort})[1] == {"reasoning_effort": effort}
     assert profile.build_api_kwargs_extras(model=model)[1] == {"reasoning_effort": "max"}
     assert profile.build_api_kwargs_extras(model="muse-ember-1.0")[1] == {"reasoning_effort": "medium"}
+    assert profile.supported_reasoning_efforts("muse-ember-1.0") == profile.supported_reasoning_efforts(model)
+    assert profile.model_capabilities["muse-ember-1.0"] == profile.model_capabilities[model]
+    assert profile.supported_reasoning_efforts("muse-synthetic-future") is None
+    assert "muse-synthetic-future" not in profile.model_capabilities
 
 
 def test_fallback_never_advertises_full_tier_models(tmp_path, monkeypatch):

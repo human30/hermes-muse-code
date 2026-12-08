@@ -192,7 +192,18 @@ def register(ctx) -> None:
 # Meta's accepted levels ever change, update this tuple (and the pin test).
 _META_WIRE_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 _EMBER_11 = "muse-ember-1.1"
-_EMBER_11_EFFORTS = (*_META_WIRE_EFFORTS, "max")
+_EMBER_EFFORTS = (*_META_WIRE_EFFORTS, "max")
+# Official limits: https://dev.meta.ai/docs/muse-ember. The provider's per-request
+# output budget and supported input transport stay narrower than these model limits.
+_EMBER_CAPABILITIES = {
+    model: {
+        "context_window": 1_048_576,
+        "supports_reasoning": True,
+        "supports_vision": True,
+        "supports_tools": True,
+    }
+    for model in ("muse-ember-1.0", _EMBER_11)
+}
 
 # Canonical low→high ladder, vendored alongside the tuple above: clamp
 # targets resolve against this ordering.
@@ -337,7 +348,11 @@ if _HERMES_AVAILABLE:
             ]
 
         def supported_reasoning_efforts(self, model):
-            return _EMBER_11_EFFORTS if model == _EMBER_11 else _META_WIRE_EFFORTS
+            if model in _EMBER_CAPABILITIES:
+                return _EMBER_EFFORTS
+            if model in self.fallback_models:
+                return _META_WIRE_EFFORTS
+            return None
 
         def build_api_kwargs_extras(
             self,
@@ -349,7 +364,7 @@ if _HERMES_AVAILABLE:
             rc = reasoning_config or {}
             effort = str(rc.get("effort") or "").strip().lower()
             ember_11 = context.get("model") == _EMBER_11
-            supported = self.supported_reasoning_efforts(context.get("model"))
+            supported = self.supported_reasoning_efforts(context.get("model")) or _META_WIRE_EFFORTS
             if rc.get("enabled") is False or effort == "none":
                 mapped = "minimal"
             else:
@@ -391,14 +406,7 @@ if _HERMES_AVAILABLE:
             "muse-ember-1.0",
             _EMBER_11,
         ),
-        model_capabilities={
-            _EMBER_11: {
-                "context_window": 1_048_576,
-                "supports_reasoning": True,
-                "supports_vision": True,
-                "supports_tools": True,
-            },
-        },
+        model_capabilities=_EMBER_CAPABILITIES,
     )
 
     register_provider(muse_code)
