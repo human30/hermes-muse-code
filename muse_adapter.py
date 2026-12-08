@@ -28,6 +28,8 @@ import http.client
 import http.server
 import json
 import os
+import select
+import socket
 import sys
 import threading
 import urllib.error
@@ -484,6 +486,27 @@ def _responses_terminal_frame(lines: list[str]) -> bool:
     )
 
 
+def _watch_stream_disconnect(downstream, origin, done, cancelled):
+    """Wake a blocked buffered upstream read once the client has closed."""
+    while not done.is_set():
+        try:
+            readable, _, _ = select.select([downstream], [], [], 0.1)
+            if not readable:
+                continue
+            if downstream.recv(1, socket.MSG_PEEK):
+                done.wait(0.1)
+                continue
+        except (OSError, ValueError):
+            pass
+        if not done.is_set():
+            cancelled.set()
+            try:
+                origin.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return
+
+
 class _AdapterHandler(http.server.BaseHTTPRequestHandler):
     """One proxied request: adapt the request, relay the answer, restore names."""
 
@@ -723,6 +746,27 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         require_terminal: bool,
     ) -> None:
         self._send_upstream_headers(status, headers)
+        done = threading.Event()
+        cancelled = threading.Event()
+        worker = None
+        # urllib's HTTPResponse uses a buffered SocketIO; keep the socket itself
+        # so shutdown can interrupt read1(), including on TLS and chunked HTTP.
+        raw = getattr(getattr(upstream, "fp", None), "raw", None)
+        origin = getattr(raw, "_sock", None)
+        if isinstance(origin, socket.socket):
+            worker = threading.Thread(target=_watch_stream_disconnect,
+                                      args=(self.connection, origin, done, cancelled), daemon=True)
+            worker.start()
+        try:
+            self._copy_event_stream(upstream, reverse, require_terminal, cancelled)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # finally in the caller closes the upstream response
+        finally:
+            done.set()
+            if worker is not None:
+                worker.join(timeout=0.3)
+
+    def _copy_event_stream(self, upstream, reverse, require_terminal, cancelled):
         restorer = SseRestorer(reverse)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         buffer = ""
@@ -754,6 +798,8 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                     frame.clear()
                 else:
                     frame.append(restorer.feed(line))
+        if cancelled.is_set():
+            return
         if not require_terminal:
             buffer += decoder.decode(b"", True)
             if buffer:

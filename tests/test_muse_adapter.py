@@ -878,9 +878,8 @@ def test_upstream_short_content_length_emits_an_explicit_error():
         assert forbidden not in raw
 
 
-def test_consumer_cancel_closes_the_upstream_stream_and_keeps_the_server_alive():
+def test_consumer_cancel_closes_silent_upstream_without_waiting_for_another_chunk():
     closed = threading.Event()
-    release = threading.Event()
 
     def respond(record, handler):
         if record["path"].endswith("/models"):
@@ -889,18 +888,17 @@ def test_consumer_cancel_closes_the_upstream_stream_and_keeps_the_server_alive()
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream")
         handler.end_headers()
+        handler.wfile.write(_event_bytes({"type": "response.output_text.delta", "delta": "a"}))
+        handler.wfile.flush()
+        # A server that sends nothing else still observes the adapter's FIN.
+        handler.connection.settimeout(3)
         try:
-            handler.wfile.write(_event_bytes({"type": "response.output_text.delta", "delta": "a"}))
-            handler.wfile.flush()
-            deadline = 15
-            while deadline > 0 and not release.is_set():
-                # Keep writing; a closed proxy-to-upstream socket surfaces as an error.
-                handler.wfile.write(b": keepalive\n\n")
-                handler.wfile.flush()
-                release.wait(timeout=0.05)
-                deadline -= 0.05
-        except (BrokenPipeError, ConnectionResetError, OSError):
+            if handler.connection.recv(1) == b"":
+                closed.set()
+        except ConnectionResetError:
             closed.set()
+        except TimeoutError:
+            pass
 
     upstream = _FakeUpstream(respond)
     log_lines = []
@@ -911,11 +909,10 @@ def test_consumer_cancel_closes_the_upstream_stream_and_keeps_the_server_alive()
         response = _post(running.base_url + "/responses", {"stream": True})
         assert b"response.output_text.delta" in response.readline()
         response.close()  # consumer cancel
-        assert closed.wait(timeout=10), "upstream was not released after consumer cancel"
+        assert closed.wait(timeout=1.5), "silent upstream was not released promptly after consumer cancel"
         with urllib.request.urlopen(running.base_url + "/models", timeout=10) as health:
             assert health.status == 200
     finally:
-        release.set()
         running.close()
         upstream.close()
     assert not any("Authorization" in line or "sentinel" in line for line in log_lines)
