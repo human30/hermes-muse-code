@@ -130,7 +130,23 @@ def test_provider_registered_with_expected_wiring(tmp_path, monkeypatch):
         "muse-spark-1.3",
         "muse-spark-1.3-contributor",
         "muse-ember-1.0",
+        "muse-ember-1.1",
     )
+
+
+def test_ember_11_fallback_has_context_and_reasoning_metadata(tmp_path, monkeypatch):
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "missing.json"))
+    _, registered = _load_plugin()
+    profile = registered["muse-code"]
+    model = "muse-ember-1.1"
+    assert model in profile.fallback_models
+    assert "muse-ember-1.0" in profile.fallback_models
+    assert model + "-contributor" not in profile.fallback_models
+    assert profile.model_capabilities[model]["context_window"] == 1_048_576
+    for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+        assert profile.build_api_kwargs_extras(model=model, reasoning_config={"effort": effort})[1] == {"reasoning_effort": effort}
+    assert profile.build_api_kwargs_extras(model=model)[1] == {"reasoning_effort": "max"}
+    assert profile.build_api_kwargs_extras(model="muse-ember-1.0")[1] == {"reasoning_effort": "medium"}
 
 
 def test_fallback_never_advertises_full_tier_models(tmp_path, monkeypatch):

@@ -150,6 +150,8 @@ def register(ctx) -> None:
 # api_mode below, this is a Meta wire fact the plugin already pins; if
 # Meta's accepted levels ever change, update this tuple (and the pin test).
 _META_WIRE_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
+_EMBER_11 = "muse-ember-1.1"
+_EMBER_11_EFFORTS = (*_META_WIRE_EFFORTS, "max")
 
 # Canonical low→high ladder, vendored alongside the tuple above: clamp
 # targets resolve against this ordering.
@@ -282,11 +284,13 @@ if _HERMES_AVAILABLE:
         ):
             rc = reasoning_config or {}
             effort = str(rc.get("effort") or "").strip().lower()
+            ember_11 = context.get("model") == _EMBER_11
+            supported = _EMBER_11_EFFORTS if ember_11 else _META_WIRE_EFFORTS
             if rc.get("enabled") is False or effort == "none":
                 mapped = "minimal"
             else:
-                clamped = _clamp_effort(effort, _META_WIRE_EFFORTS)
-                mapped = clamped if clamped in _META_WIRE_EFFORTS else "medium"
+                clamped = _clamp_effort(effort, supported)
+                mapped = clamped if clamped in supported else ("max" if ember_11 else "medium")
             return {}, {"reasoning_effort": mapped}
 
     muse_code = MuseCodeSubscriptionProfile(
@@ -320,7 +324,16 @@ if _HERMES_AVAILABLE:
             "muse-spark-1.3",
             "muse-spark-1.3-contributor",
             "muse-ember-1.0",
+            _EMBER_11,
         ),
+        model_capabilities={
+            _EMBER_11: {
+                "context_window": 1_048_576,
+                "supports_reasoning": True,
+                "supports_vision": True,
+                "supports_tools": True,
+            },
+        },
     )
 
     register_provider(muse_code)
