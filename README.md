@@ -90,6 +90,32 @@ to `root-device-cache` in each authorized profile. This replaces local credentia
 the fixed root `muse-code-sub.json` only; arbitrary paths, symlinks, hard links, and files with
 group/other permissions are not accepted. Without this setting the profile-local policy is
 unchanged. Renew a shared login in the root profile only; never mount the credential into a tool sandbox.
+When shared mode is enabled, renewal always writes the fixed root cache. A conflicting
+`MUSE_CODE_SUB_CREDENTIALS` override is rejected before authentication starts.
+
+Device login honors `HTTP_PROXY` / `HTTPS_PROXY` and `NO_PROXY` (including lowercase forms).
+Use an `http://` proxy endpoint for CONNECT: the HTTPS request inside the tunnel still uses
+normal TLS verification. A TLS-encrypted proxy endpoint itself (`https://` proxy URL) is not supported.
+
+### Model picker compatibility
+
+Some Hermes versions recognize the plugin during inference setup but omit its native picker row
+when the device cache is the only auth source. Settings-only providers without a URL or key may
+then be grouped together. If the other provider does not declare the same API mode, an explicit
+mode and model list can display a separate **configuration** row:
+
+```yaml
+providers:
+  muse-code:
+    api_mode: codex_responses
+    models:
+      - muse-ember-1.1
+```
+
+This is not a native authenticated row and does not prove that the subscription can be used for
+inference. It does not resolve grouping with another keyless entry sharing the same API mode,
+nor change the credential policy. The [Hermes core issue draft](docs/hermes-picker-issue-draft.md)
+describes both current limitations; the characterization tests deliberately pin them.
 
 `providers.muse-code.prompt_cache_retention` can optionally be `in_memory` or `24h`.
 The loopback adapter does not choose a policy when unset, and a per-request value overrides the profile setting.

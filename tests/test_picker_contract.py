@@ -72,12 +72,13 @@ def test_dedicated_row_coexists_with_keyless_other_provider(tmp_path):
     assert not any(m.startswith("muse-") for m in rows["other"][1])
 
 
-def test_profile_cache_only_credential_is_not_yet_visible_to_host_picker(tmp_path):
+def test_characterization_core_omits_native_row_for_cache_only_auth(tmp_path):
+    """Pins a current Hermes limitation; passing does not mean it is fixed."""
     rows = _rows(tmp_path, {"other": {"name": "Other"}}, cache=True)
     assert "muse-code" not in rows
 
 
-def test_keyless_user_providers_share_one_row_core_behavior(tmp_path):
+def test_characterization_core_merges_keyless_user_provider_rows(tmp_path):
     # Characterises core grouping: no URL + no credential + no api_mode => one group, first slug wins.
     rows = _rows(tmp_path, {"alpha": {"name": "Alpha", "models": ["a1"]},
                             "muse-code": {"models": ["muse-spark-1.3"]}}, cache=True)
