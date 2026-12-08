@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import atexit
 import codecs
+import hashlib
 import http.client
 import http.server
 import json
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 
 # Version of the wire rules below; bump with ADAPTER_CONTRACT.md.
-ADAPTER_VERSION = 3
+ADAPTER_VERSION = 4
 
 # Default upstream origin; tests override it with a local fake.
 DEFAULT_UPSTREAM = "https://api.meta.ai"
@@ -103,6 +104,7 @@ PASSTHROUGH_ENV_VAR = "MUSE_CODE_ADAPTER"
 
 # Requests larger than this are refused (images, huge prompts).
 MAX_BODY_BYTES = 32 * 1024 * 1024
+MAX_FUNCTION_NAME = 64
 
 # Ports tried in order, so a persisted base URL stays stable across restarts.
 DEFAULT_PORTS = (43219, 43220, 43221, 43222)
@@ -483,9 +485,52 @@ def _tool_names_within_wire_limit(body: Mapping[str, Any]) -> bool:
             continue
         definition = tool.get("function")
         name = definition.get("name") if isinstance(definition, dict) else tool.get("name")
-        if isinstance(name, str) and len(name) > 64:
+        if isinstance(name, str) and len(name) > MAX_FUNCTION_NAME:
             return False
     return True
+
+
+def _flat_responses_names(items: object, item_type: str) -> set[str]:
+    if not isinstance(items, list):
+        return set()
+    return {
+        item["name"] for item in items
+        if isinstance(item, dict) and item.get("type") == item_type
+        and isinstance(item.get("name"), str)
+    }
+
+
+def _responses_length_aliases(body: Mapping[str, Any], existing: AliasPlan) -> AliasPlan:
+    """Map oversized Responses names for protocol compatibility on the first send."""
+    names = _flat_responses_names(body.get("tools"), "function")
+    names |= _flat_responses_names(body.get("input"), "function_call")
+    reserved = names | set(existing.reverse) | set(COLLIDING_TOOL_NAMES)
+    aliases = dict(existing.aliases)
+    for name in sorted(names):
+        if len(name) <= MAX_FUNCTION_NAME:
+            continue
+        # ASCII only; a digest distinguishes names that have the same prefix.
+        stem = "".join(c if c.isascii() and (c.isalnum() or c in "_-") else "_" for c in name[:39])
+        fingerprint = hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        base = f"mcp_{stem}_{fingerprint}"
+        alias = base
+        index = 2
+        while alias in reserved:
+            suffix = f"_{index}"
+            alias = base[:MAX_FUNCTION_NAME - len(suffix)] + suffix
+            index += 1
+        reserved.add(alias)
+        aliases[name] = alias
+    return AliasPlan(aliases=aliases, reverse={alias: name for name, alias in aliases.items()})
+
+
+def _prepare_normal_request(
+    body: _JsonRecord, *, responses: bool, prompt_cache_retention: str | None,
+) -> AdaptedRequest:
+    plan = plan_tool_aliases(body.get("tools"))
+    if responses:
+        plan = _responses_length_aliases(body, plan)
+    return transform_request_body(body, plan, prompt_cache_retention=prompt_cache_retention)
 
 
 def _responses_terminal_frame(lines: list[str]) -> bool:
@@ -663,7 +708,11 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 notes.append("body not JSON; relayed as-is")
             else:
                 if _is_record(parsed):
-                    if not _tool_names_within_wire_limit(parsed):
+                    adapted = _prepare_normal_request(
+                        parsed, responses=pathname.endswith("/responses"),
+                        prompt_cache_retention=config.prompt_cache_retention,
+                    )
+                    if not _tool_names_within_wire_limit(adapted.body):
                         payload = b'{"error":{"type":"invalid_request_error","message":"Function tool names must be at most 64 characters."}}'
                         self.send_response(400)
                         self.send_header("Content-Type", "application/json")
@@ -672,10 +721,10 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                         self._headers_sent = True
                         self.wfile.write(payload)
                         return
-                    parsed_body = parsed
-                    adapted = transform_request_body(
-                        parsed, prompt_cache_retention=config.prompt_cache_retention
-                    )
+                    # A newly accepted length-normalized request does not opt
+                    # into the separate legacy provider-refusal policy.
+                    if all(len(name) <= MAX_FUNCTION_NAME for name in adapted.plan.aliases):
+                        parsed_body = parsed
                     body = json.dumps(
                         adapted.body, separators=(",", ":"), ensure_ascii=False
                     ).encode("utf-8")

@@ -54,7 +54,7 @@ def tool(name, **extra):
 
 
 def test_contract_version_upstream_and_collision_set_are_pinned():
-    assert adapter.ADAPTER_VERSION == 3
+    assert adapter.ADAPTER_VERSION == 4
     assert adapter.DEFAULT_UPSTREAM == "https://api.meta.ai"
     assert adapter.DEFAULT_PORTS == (43219, 43220, 43221, 43222)
     for name in (
@@ -329,17 +329,91 @@ def _post(url, payload, headers=None):
     return urllib.request.urlopen(request, timeout=10)
 
 
-def test_first_request_validates_flat_and_nested_tool_name_lengths():
+def test_first_request_keeps_64_char_names_and_rejects_oversized_unsupported_shapes():
     upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"ok": True}))
     running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
     try:
         with _post(running.base_url + "/responses", {"tools": [tool("x" * 64)]}) as response:
             assert response.status == 200
-        for name in (tool("x" * 65), {"type": "function", "function": {"name": "x" * 65}}):
+        for url, name in (
+            ("/chat/completions", tool("x" * 65)),
+            ("/responses", {"type": "function", "function": {"name": "x" * 65}}),
+        ):
             with pytest.raises(urllib.error.HTTPError) as error:
-                _post(running.base_url + "/responses", {"tools": [name]})
+                _post(running.base_url + url, {"tools": [name]})
             assert error.value.code == 400
             error.value.close()
+        assert len(upstream.requests) == 1
+        assert json.loads(upstream.requests[0]["body"])["tools"][0]["name"] == "x" * 64
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_responses_length_aliases_stay_stable_and_request_local():
+    long_a, long_b = "mcp_server__" + "x" * 64 + "a", "mcp_server__" + "x" * 64 + "b"
+    declared = [tool(long_a), tool(long_b)]
+
+    def prepare(tools):
+        return adapter._prepare_normal_request({"tools": tools}, responses=True, prompt_cache_retention=None)
+
+    base_plan = prepare(declared).plan.aliases
+    reserved = base_plan[long_a]
+    collision_tools = [*declared, tool(reserved)]
+    collided = prepare(collision_tools).plan
+    assert collided.aliases == prepare(list(reversed(collision_tools))).plan.aliases
+    assert collided.aliases[long_a].endswith("_2")
+    assert len(set(collided.aliases.values()) | {reserved}) == 3
+    assert all(len(name) <= 64 for name in collided.reverse)
+    assert prepare(declared).plan.aliases == base_plan
+    assert [t["name"] for t in declared] == [long_a, long_b]
+
+
+def test_length_alias_roundtrips_responses_definitions_history_deltas_and_final_calls():
+    long_name = "mcp_demo_server__" + "operation_" * 8
+    long_history_only = "mcp_demo_server__" + "retired_tool_" * 8
+
+    def respond(record, handler):
+        sent = json.loads(record["body"])
+        wire_name = sent["tools"][0]["name"]
+        call = {"type": "function_call", "id": "fn", "name": wire_name, "arguments": ""}
+        _send_sse(handler, [
+            {"type": "response.output_item.added", "item": call},
+            {"type": "response.function_call_arguments.delta", "item_id": "fn", "name": wire_name, "delta": "{}"},
+            {"type": "response.output_item.done", "item": call},
+            {"type": "response.completed", "response": {"tools": sent["tools"], "output": [call]}},
+        ])
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        req = {"tools": [tool(long_name)], "input": [
+            {"type": "function_call", "name": long_name},
+            {"type": "function_call", "name": long_history_only},
+        ]}
+        with _post(running.base_url + "/responses", req) as response:
+            added, delta, done, final = _events_of(response.read())
+        sent = json.loads(upstream.requests[0]["body"])
+        assert len(sent["tools"][0]["name"]) <= 64
+        assert sent["input"][0]["name"] == sent["tools"][0]["name"]
+        assert len(sent["input"][1]["name"]) <= 64 and sent["input"][1]["name"] != long_history_only
+        assert added["item"]["name"] == delta["name"] == done["item"]["name"] == long_name
+        assert final["response"]["tools"][0]["name"] == final["response"]["output"][0]["name"] == long_name
+        assert done["item"]["arguments"] == "{}"
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_length_normalized_request_does_not_enter_legacy_refusal_retry():
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"error": {"code": "client_attestation_denied"}}, status=403))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            _post(running.base_url + "/responses", {"tools": [tool("x" * 65), tool("synthetic_short")]})
+        with error.value as response:
+            assert response.code == 403
+            assert json.load(response)["error"]["code"] == "client_attestation_denied"
         assert len(upstream.requests) == 1
     finally:
         running.close()
