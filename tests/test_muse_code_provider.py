@@ -497,6 +497,28 @@ KEY_OK = {
 }
 
 
+def test_cache_replacement_preserves_old_file_on_failure(tmp_path):
+    login = _load_login()
+    target = tmp_path / "cache.json"
+    login.write_cache({"apiKey": "synthetic-old"}, target, confined_home=tmp_path)
+    before = target.read_bytes()
+    with patch.object(login.os, "replace", side_effect=OSError("synthetic failure")):
+        with pytest.raises(OSError):
+            login.write_cache({"apiKey": "synthetic-new"}, target, confined_home=tmp_path)
+    assert target.read_bytes() == before
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert sorted(tmp_path.iterdir()) == [target]
+    alternate = tmp_path / "hardlink.json"
+    os.link(target, alternate)
+    with pytest.raises(OSError):
+        login.write_cache({"apiKey": "synthetic-new"}, alternate, confined_home=tmp_path)
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    with pytest.raises(OSError):
+        login.write_cache({"apiKey": "synthetic-new"}, target, confined_home=nested)
+    assert target.read_bytes() == before
+
+
 def test_full_login_flow_writes_cache(tmp_path):
     login = _load_login()
     cache = str(tmp_path / "creds.json")

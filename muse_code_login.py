@@ -190,7 +190,7 @@ def mint_key(access_token, onboard=True):
     }
 
 
-def write_cache(credentials, path):
+def write_cache(credentials, path, *, confined_home=None):
     """Persist credentials with owner-only permissions where supported.
 
     Retention minimization: only apiKey/accountId/email touch disk. The
@@ -204,14 +204,38 @@ def write_cache(credentials, path):
     }
     if credentials.get("email"):
         cached["email"] = credentials["email"]
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cached, fh, indent=2)
+    import stat
+    import tempfile
+    from pathlib import Path
+
+    target = Path(path).absolute()
+
+    def check():
+        if confined_home is not None and not target.resolve().is_relative_to(Path(confined_home).resolve()):
+            raise OSError("cache path outside active profile")
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("cache target is not a regular unlinked file")
+
+    check()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    check()
+    fd, staging = tempfile.mkstemp(prefix=".muse-code-", dir=target.parent)
     try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass  # Windows ACLs: file inherits user profile permissions
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cached, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        check()
+        os.replace(staging, target)
+    finally:
+        try:
+            os.unlink(staging)
+        except FileNotFoundError:
+            pass
 
 
 def main(argv=None, *, open_browser=True):
@@ -243,9 +267,12 @@ def main(argv=None, *, open_browser=True):
                 pass
         access = poll_token(device["device_code"], device["interval"], device["expires_in"])
         credentials = mint_key(access)
-        write_cache(credentials, cache)
+        write_cache(credentials, cache, confined_home=home if routed else None)
     except LoginError as exc:
         print(f"Login failed: {exc}", file=sys.stderr)
+        return 1
+    except OSError:
+        print("Login failed: secure credential cache update failed.", file=sys.stderr)
         return 1
     print("Signed in. Model access depends on Meta's subscription policy.")
     return 0
