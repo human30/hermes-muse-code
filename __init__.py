@@ -243,7 +243,15 @@ if _HERMES_AVAILABLE:
         # returns, except the endpoint families verified as non-chat
         # (segmentation, image, voice). New chat models appear without a
         # plugin update; only a brand-new non-chat family needs an entry here.
-        _NON_CHAT_PREFIXES = ("sam-", "muse-image-", "muse-voice-")
+        _NON_CHAT_PREFIXES = (
+            "sam-",
+            "muse-image-",
+            "muse-voice-",
+            "assetgen-",
+            "muse-spark-1.0",
+            "muse-spark-1.1",
+            "muse-spark-1.2",
+        )
 
         def runtime_base_url(
             self, *, api_key: str, default: str, env_url: str
@@ -344,9 +352,7 @@ if _HERMES_AVAILABLE:
             "muse-wonder-1.0-contributor",
             "muse-spark-1.3",
             "muse-spark-1.3-contributor",
-            "muse-spark-1.2",
-            "muse-spark-1.2-contributor",
-            "muse-spark-1.1",
+            "muse-ember-1.0",
         ),
     )
 
