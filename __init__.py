@@ -254,6 +254,10 @@ if _HERMES_AVAILABLE:
             """Reject legacy rows, including those inherited from the root pool."""
             return ""
 
+        def seed_pool_credentials(self, *, suppressed_sources, explicitly_configured):
+            """Do not seed the generic pool with a profile-owned subscription key."""
+            return []
+
         def fetch_models(
             self,
             *,
@@ -298,7 +302,8 @@ if _HERMES_AVAILABLE:
         display_name="Muse Code (subscription)",
         description="Muse chat models billed to the local Muse Code monthly login",
         signup_url="https://github.com/TheStreamCode/hermes-muse-code#login-once",
-        env_vars=(),  # Never auto-seed a cache/env key into Hermes' shared pool.
+        env_vars=(ENV_VAR,),
+        secret_env_vars=(ENV_VAR,),
         base_url=DEFAULT_BASE_URL,  # Catalog discovery does not need the wire adapter.
         auth_type="api_key",
         auth_handler=_auth_handler,

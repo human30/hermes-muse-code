@@ -123,7 +123,8 @@ def test_provider_registered_with_expected_wiring(tmp_path, monkeypatch):
     assert module.DEFAULT_BASE_URL == "https://api.meta.ai/v1"
     assert profile.api_mode == "codex_responses"
     assert profile.auth_type == "api_key"
-    assert profile.env_vars == ()
+    assert profile.env_vars == profile.secret_env_vars == ("MUSE_CODE_SUB_TOKEN",)
+    assert profile.seed_pool_credentials(suppressed_sources=frozenset(), explicitly_configured=True) == []
     assert profile.fallback_models == (
         "muse-wonder-1.0",
         "muse-wonder-1.0-contributor",
