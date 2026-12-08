@@ -81,7 +81,7 @@ rate-limited and the plugin never re-mints on its own.
 
 This is a review archive, not a deployment recommendation. No production install, live login,
 or inference was performed as part of the final review. Device-cache validation, bounded proxy
-transport, premature SSE termination, cancellation, and ordinary request tool-name validation
+transport, premature SSE termination, cancellation, and ordinary request tool-name normalization
 are covered by local tests. The picker workaround is configuration-only; its native auth gate
 and grouping issue remain open in Hermes core. The existing client-attestation refusal policy,
 its retry-specific cache fallback, and retry-generated aliases are unchanged.
@@ -128,6 +128,13 @@ describes both current limitations; the characterization tests deliberately pin 
 
 `providers.muse-code.prompt_cache_retention` can optionally be `in_memory` or `24h`.
 The loopback adapter does not choose a policy when unset, and a per-request value overrides the profile setting.
+An ordinary client retry (tested with a synthetic HTTP 429) preserves the prepared retention and
+`store` fields. The adapter does not initiate additional transient retries.
+
+For normal Responses requests, oversized flat MCP function names are mapped to deterministic
+identifiers of at most 64 characters and restored in the response. The mapping is request-local
+and consistent across declarations, call history, streaming events, and final calls. This does
+not expand the separate handling of provider access refusals.
 
 For Ember 1.1 on Hermes versions whose Responses transport defaults to `medium`, select
 `max` explicitly if you want Meta's published default. The plugin declares the supported
