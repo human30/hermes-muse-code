@@ -56,7 +56,7 @@ def tool(name, **extra):
 
 
 def test_contract_version_upstream_and_collision_set_are_pinned():
-    assert adapter.ADAPTER_VERSION == 4
+    assert adapter.ADAPTER_VERSION == 5
     assert adapter.DEFAULT_UPSTREAM == "https://api.meta.ai"
     assert adapter.DEFAULT_PORTS == (43219, 43220, 43221, 43222)
     for name in (
@@ -318,6 +318,9 @@ def _send_sse(handler, events):
 
 
 def _post(url, payload, headers=None):
+    # Ordinary SDK inference always supplies a model. Negative consent tests
+    # below submit their own raw bytes rather than using this fixture.
+    payload = {"model": "muse-ember-1.1", **payload}
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
@@ -329,6 +332,43 @@ def _post(url, payload, headers=None):
         },
     )
     return urllib.request.urlopen(request, timeout=10)
+
+
+@pytest.mark.parametrize("passthrough", [False, True])
+def test_consent_is_request_local_and_fail_closed(passthrough):
+    header = "X-Tbh-Contributor-Mode"
+    observed = []
+
+    def respond(_record, handler):
+        observed.append(handler.headers.get_all(header))
+        _send_json(handler, {"ok": True})
+
+    upstream = _FakeUpstream(respond)
+    relay = adapter.start_adapter(upstream=upstream.origin, ports=(0,), passthrough=passthrough)
+    try:
+        for path in ("/responses", "/chat/completions", "/embeddings"):
+            for model, stale, expected in (("muse-ember-1.1", "1", "0"),
+                                            ("muse-spark-1.3-contributor", "0", "1"),
+                                            ("muse-wonder-1.0", "1", "0")):
+                with _post(relay.base_url + path, {"model": model}, {header: stale}) as response:
+                    assert response.status == 200
+                assert observed[-1] == [expected]
+        with urllib.request.urlopen(urllib.request.Request(relay.base_url + "/models", headers={header: "1"})):
+            assert observed[-1] is None
+        count = len(observed)
+        for raw, path in [(b'{}', '/responses'), (b'[]', '/responses'), (b'{', '/responses'),
+                          (b'{"model":null}', '/responses'), (b'{"model":" "}', '/responses'),
+                          (b'{"model":"muse-ember-1.1","model":"muse-x-contributor"}', '/responses'),
+                          (b'{"model":"muse-ember-1.1"}', '/unknown')]:
+            request = urllib.request.Request(relay.base_url + path, data=raw, headers={header: "1"})
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(request, timeout=5)
+            assert error.value.code == 400
+            error.value.close()
+        assert len(observed) == count
+    finally:
+        relay.close()
+        upstream.close()
 
 
 def test_first_request_keeps_64_char_names_and_rejects_oversized_unsupported_shapes():

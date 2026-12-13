@@ -29,6 +29,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import select
 import socket
 import sys
@@ -40,7 +41,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 
 # Version of the wire rules below; bump with ADAPTER_CONTRACT.md.
-ADAPTER_VERSION = 4
+ADAPTER_VERSION = 5
 
 # Default upstream origin; tests override it with a local fake.
 DEFAULT_UPSTREAM = "https://api.meta.ai"
@@ -115,6 +116,27 @@ DEFAULT_PORTS = (43219, 43220, 43221, 43222)
 HEALTH_PATH = "/__muse_adapter/health"
 
 _JsonRecord = dict[str, Any]
+
+_CONSENT_HEADER = "x-tbh-contributor-mode"
+_MODEL_ID = re.compile(r"muse-[a-z0-9]+(?:[.-][a-z0-9]+)*\Z", re.ASCII)
+_MODEL_POST_PATHS = frozenset({"/v1/responses", "/v1/chat/completions", "/v1/embeddings"})
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> _JsonRecord:
+    result: _JsonRecord = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("ambiguous JSON field")
+        result[name] = value
+    return result
+
+
+def _consent_request(body: bytes) -> tuple[_JsonRecord, str]:
+    parsed = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+    model = parsed.get("model") if isinstance(parsed, dict) else None
+    if not isinstance(model, str) or not _MODEL_ID.fullmatch(model):
+        raise ValueError("missing or invalid Muse model ID")
+    return parsed, "1" if model.endswith("-contributor") else "0"
 
 
 def is_adapted_path(pathname: str) -> bool:
@@ -719,7 +741,7 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         merged: dict[str, str] = {}
         for name, value in self.headers.items():
             lower = name.lower()
-            if lower in ("host", "content-length", "accept-encoding"):
+            if lower in ("host", "content-length", "accept-encoding", _CONSENT_HEADER):
                 continue
             if lower in _HOP_BY_HOP:
                 continue
@@ -744,40 +766,41 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         notes: list[str] = []
         parsed_body: _JsonRecord | None = None
 
-        if (
-            not config.passthrough
-            and method == "POST"
-            and is_adapted_path(pathname)
-            and raw_body
-        ):
+        headers = self._upstream_headers()
+        parsed = None
+        if method == "POST":
             try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except ValueError:
-                notes.append("body not JSON; relayed as-is")
-            else:
-                if _is_record(parsed):
-                    adapted = _prepare_normal_request(
-                        parsed, responses=pathname.endswith("/responses"),
-                        prompt_cache_retention=config.prompt_cache_retention,
-                    )
-                    if not _tool_names_within_wire_limit(adapted.body):
-                        payload = b'{"error":{"type":"invalid_request_error","message":"Function tool names must be at most 64 characters."}}'
-                        self.send_response(400)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(payload)))
-                        self.end_headers()
-                        self._headers_sent = True
-                        self.wfile.write(payload)
-                        return
-                    # A newly accepted length-normalized request does not opt
-                    # into the separate legacy provider-refusal policy.
-                    if all(len(name) <= MAX_FUNCTION_NAME for name in adapted.plan.aliases):
-                        parsed_body = parsed
-                    body = json.dumps(
-                        adapted.body, separators=(",", ":"), ensure_ascii=False
-                    ).encode("utf-8")
-                    reverse = adapted.plan.reverse
-                    notes.extend(adapted.notes)
+                if pathname not in _MODEL_POST_PATHS:
+                    raise ValueError("unsupported model request path")
+                parsed, headers[_CONSENT_HEADER] = _consent_request(raw_body)
+            except (ValueError, RecursionError):
+                self.send_error(400, "Expected a supported endpoint and an explicit Muse model ID")
+                return
+
+        if not config.passthrough and parsed is not None and is_adapted_path(pathname):
+            adapted = _prepare_normal_request(
+                parsed,
+                responses=pathname.endswith("/responses"),
+                prompt_cache_retention=config.prompt_cache_retention,
+            )
+            if not _tool_names_within_wire_limit(adapted.body):
+                payload = b'{"error":{"type":"invalid_request_error","message":"Function tool names must be at most 64 characters."}}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self._headers_sent = True
+                self.wfile.write(payload)
+                return
+            # A newly accepted length-normalized request does not opt
+            # into the separate legacy provider-refusal policy.
+            if all(len(name) <= MAX_FUNCTION_NAME for name in adapted.plan.aliases):
+                parsed_body = parsed
+            body = json.dumps(adapted.body, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+            reverse = adapted.plan.reverse
+            notes.extend(adapted.notes)
 
         target = config.upstream.rstrip("/") + self.path
 
@@ -785,7 +808,7 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             request = urllib.request.Request(
                 target,
                 data=payload if method == "POST" else None,
-                headers=self._upstream_headers(),
+                headers=headers,
                 method=method,
             )
             try:

@@ -40,8 +40,7 @@ logger = logging.getLogger(__name__)
 ENV_VAR = "MUSE_CODE_SUB_TOKEN"
 CREDENTIALS_ENV_VAR = "MUSE_CODE_SUB_CREDENTIALS"
 CREDENTIALS_FILENAME = "muse-code-sub.json"
-# Direct upstream and fallback endpoint; the profile normally points at the
-# loopback wire adapter started by _adapter_base_url().
+# Direct catalog endpoint; inference must pass through the consent adapter.
 DEFAULT_BASE_URL = "https://api.meta.ai/v1"
 
 try:
@@ -171,9 +170,8 @@ def _adapter_base_url() -> str:
     Meta refuses subscription requests whose flat tool names collide with Muse
     Code's builtin names; ``muse_adapter`` aliases exactly those names on the
     wire and restores them in the response. Starting is idempotent, so repeated
-    imports and registrations reuse the same server. If no loopback port can be
-    bound, keep the direct endpoint (the pre-0.6 behavior) and warn: only the
-    exception type is logged, never credentials or payloads.
+    imports and registrations reuse the same server. Never fall back to a direct
+    inference URL: it would bypass the request-level consent policy.
 
     Called lazily, never at import: a short-lived process that only loads the
     plugin (the admission probe, ``hermes plugins validate``, a linter) must not
@@ -181,7 +179,7 @@ def _adapter_base_url() -> str:
     so an adapter left behind by another process is never adopted as this one's.
     """
     if _start_adapter is None:
-        return DEFAULT_BASE_URL
+        raise RuntimeError("Muse Code consent adapter unavailable; inference blocked")
     retention = None
     try:
         from hermes_cli.config import load_config
@@ -198,13 +196,8 @@ def _adapter_base_url() -> str:
         adapter = _start_adapter(
             log=logger.debug, error_log=logger.warning, prompt_cache_retention=retention
         )
-    except Exception as error:  # noqa: BLE001 - a bind failure must not break import
-        logger.warning(
-            "Muse Code wire adapter unavailable (%s); using %s directly",
-            type(error).__name__,
-            DEFAULT_BASE_URL,
-        )
-        return DEFAULT_BASE_URL
+    except Exception:
+        raise RuntimeError("Muse Code consent adapter unavailable; inference blocked") from None
     return adapter.base_url
 
 
@@ -328,7 +321,9 @@ if _HERMES_AVAILABLE:
         ) -> str | None:
             """Start the adapter only when resolving an owned inference key."""
             owned, _ = self.resolve_api_key_secret()
-            return _adapter_base_url() if owned and api_key == owned else DEFAULT_BASE_URL
+            if not owned or api_key != owned:
+                raise RuntimeError("Muse Code inference requires a profile-owned credential")
+            return _adapter_base_url()
 
         def resolve_api_key_secret(self) -> tuple[str, str]:
             """Own even a miss; None would fall back to Hermes' shared credential pool."""

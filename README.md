@@ -123,7 +123,12 @@ The catalog also lists `*-contributor` variants. Meta offers them at a lower quo
 using that traffic as training data; they are not a free upgrade of the standard model, and the
 choice is the account holder's. The plugin never selects one on its own: background work (title
 generation, compression) runs on whatever model you picked, so picking a contributor model
-extends that consent to those calls too. Pick the plain id when you want the standard tier.
+extends that consent to those calls too. For ordinary model IDs (including Ember) this plugin
+sends `X-Tbh-Contributor-Mode: 0`; only an explicit `*-contributor` ID sends `1`.
+It replaces conflicting caller headers, including in passthrough mode. An ambiguous request
+or unavailable consent adapter blocks inference rather than falling back to a direct send.
+This expresses the caller's choice; Meta does not document this as a Standard-service or
+no-training guarantee for a third-party subscription client.
 
 ## Troubleshooting
 

@@ -13,7 +13,7 @@ import sys
 import types
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -264,8 +264,9 @@ def test_adapter_starts_only_at_first_owned_inference(tmp_path, monkeypatch):
     with patch.object(module, "_start_adapter") as start:
         start.return_value.base_url = "synthetic-loopback"
         assert profile.resolve_api_key_secret()[0] == "synthetic-runtime-key"
-        assert profile.runtime_base_url(api_key="", default="", env_url="") == module.DEFAULT_BASE_URL
-        assert profile.runtime_base_url(api_key="foreign", default="", env_url="") == module.DEFAULT_BASE_URL
+        for key in ("", "foreign"):
+            with pytest.raises(RuntimeError, match="profile-owned"):
+                profile.runtime_base_url(api_key=key, default="", env_url="")
         start.assert_not_called()
         assert profile.runtime_base_url(api_key="synthetic-runtime-key", default="", env_url="") == "synthetic-loopback"
         start.assert_called_once()
@@ -285,14 +286,14 @@ def test_base_url_uses_the_loopback_adapter(tmp_path, monkeypatch):
     assert "attacker.test" not in base_url
 
 
-def test_adapter_bind_failure_falls_back_to_direct(tmp_path, monkeypatch, caplog):
+def test_adapter_failure_never_falls_back_to_direct(tmp_path, monkeypatch):
     cache = tmp_path / "muse-code-sub.json"
     cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
     monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
     module, profiles = _load_plugin()
-    with patch.object(module, "_start_adapter", side_effect=OSError("synthetic")):
-        assert profiles["muse-code"].runtime_base_url(api_key="synthetic-runtime-key", default="", env_url="") == module.DEFAULT_BASE_URL
-    assert "adapter unavailable" in caplog.text.lower()
+    for starter in (None, Mock(side_effect=OSError("synthetic"))):
+        with patch.object(module, "_start_adapter", starter), pytest.raises(RuntimeError, match="inference blocked"):
+            profiles["muse-code"].runtime_base_url(api_key="synthetic-runtime-key", default="", env_url="")
 
 
 def test_routed_profiles_never_read_launch_credentials(tmp_path, monkeypatch):

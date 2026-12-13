@@ -23,12 +23,14 @@ def test_sdk_rate_limit_retry_preserves_the_prepared_body(monkeypatch):
     # independent of a previous import from another checkout.
     assert Path(sys.modules["muse_adapter"].__file__).resolve().parent == here
     captured = []
+    modes = []
 
     class Origin(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
 
         def do_POST(self):
+            modes.append(self.headers.get_all("X-Tbh-Contributor-Mode"))
             captured.append(self.rfile.read(int(self.headers["Content-Length"])))
             limited = len(captured) % 2 == 1
             status = 429 if limited else 200
@@ -52,9 +54,10 @@ def test_sdk_rate_limit_retry_preserves_the_prepared_body(monkeypatch):
                                                     ({"prompt_cache_retention": "24h"}, "24h", False),
                                                     ({"prompt_cache_retention": None}, None, True)]:
                     before = len(captured)
-                    result = sdk.responses.create(model="synthetic", input="test", store=store, extra_body=override)
+                    result = sdk.responses.create(model="muse-ember-1.1", input="test", store=store, extra_body=override)
                     assert result.id == "synthetic"
                     first, second = captured[before:]
+                    assert modes[before:] == [["0"], ["0"]]
                     assert first == second
                     sent = json.loads(second)
                     assert sent["prompt_cache_retention"] == expected
