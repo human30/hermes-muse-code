@@ -71,7 +71,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
         with OpenAI(base_url=adapter.base_url, api_key="synthetic", max_retries=0, timeout=3) as client:
             for mode in ("text EOF", "tool EOF", "incomplete"):
                 try:
-                    with client.responses.create(model="synthetic", input=mode, stream=True) as events:
+                    with client.responses.create(model="muse-ember-1.1", input=mode, stream=True) as events:
                         result = _consume_codex_event_stream(events, model="synthetic")
                 except _StreamErrorEvent as error:
                     assert mode != "incomplete" and error.code == "upstream_stream_truncated", (mode, error.code)

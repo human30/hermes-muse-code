@@ -1,4 +1,11 @@
-# Muse wire adapter contract (v4)
+# Muse wire adapter contract (Hermes downstream v5)
+
+This downstream version enforces per-request consent even in passthrough mode.
+For supported inference POSTs the adapter replaces any incoming `X-Tbh-Contributor-Mode`:
+only an explicit `*-contributor` model sends `1`; other Muse IDs send `0`.
+Missing, malformed or ambiguous models and unsupported POST paths fail locally.
+Adapter startup failure does not permit direct inference. This is a wire policy, not a
+provider guarantee about retention, training, entitlement or access.
 
 Every Muse Code plugin in this family sends subscription inference through the same local
 adapter. This file pins the wire rules; `ADAPTER_VERSION` in the code is the matching constant.
