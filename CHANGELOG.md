@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Enforced per-request `X-Tbh-Contributor-Mode` consent on supported inference POSTs (including in
+  passthrough mode) and blocked inference when the consent adapter cannot bind (`ADAPTER_VERSION = 5`).
+- Hardened adapter request-target parsing and HTTP framing against scheme-relative (`//`) path
+  confusion, dot-segments, negative chunk sizes, ambiguous `Content-Length`/`Transfer-Encoding`,
+  truncated or non-POST request bodies, and non-standard JSON constants (`NaN`/`Infinity`).
+- Hardened local cache reads (`O_NOFOLLOW`, `O_NONBLOCK`, `S_ISREG`, and 64 KiB cap) and cache path
+  resolution (NUL bytes, whitespace, profile-root targets), enforced explicit `0o600` writes with
+  key validation, and sanitized untrusted `action_url` values in login payment errors.
+- Restricted `muse_adapter.py --health` to loopback `http://` targets without proxy forwarding or
+  redirects, stripped RFC 9110 `Connection`-nominated hop-by-hop headers, and prevented upstream
+  `x-muse-adapter` header spoofing.
+
 ### Fixed
 
+- Replaced `select.select` with `selectors.DefaultSelector` in the SSE disconnect watcher to avoid
+  false stream cancellations above `FD_SETSIZE` (1024 file descriptors).
+- Restored multi-line `data:` SSE frames, collected `response.function_call_arguments.done`
+  arguments for empty-argument repair, guarded JSON decoding against `RecursionError`, bounded
+  buffered upstream payload reads, and returned OpenAI-compatible JSON errors (`400`/`413`/`502`)
+  carrying `x-muse-adapter`.
+- Hardened Hermes config lookup against non-mapping structures, deduplicated and validated live
+  `fetch_models()` entries, serialized `RunningAdapter.close()`, and logged adapter startup
+  exception types (without secrets) before blocking inference.
 - Restarts reclaim the saved Muse Code adapter port or stop if another listener owns it.
 - Login validates verification URLs, device timing and account fields before opening the
   browser or saving credentials. Numeric account IDs are accepted.

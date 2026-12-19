@@ -821,3 +821,116 @@ def test_login_auth_contract_is_pinned():
     assert login.TOKEN_URL == "https://auth.meta.com/oidc/device/token/"
     assert login.KEY_URL == "https://api.meta.ai/muse-code/key"
     assert login.API_VERSION == "1.0.0"
+
+
+def test_read_cached_key_rejects_symlink_oversized_and_fifo(tmp_path, monkeypatch):
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"apiKey": "synthetic-key"}))
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(link))
+    module, _ = _load_plugin()
+    assert module.read_cached_key() == ""
+
+    huge = tmp_path / "huge.json"
+    huge.write_text('{"apiKey":"' + "a" * (module._MAX_CACHE_BYTES + 128) + '"}')
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(huge))
+    assert module.read_cached_key() == ""
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.json"
+        os.mkfifo(fifo)
+        monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(fifo))
+        assert module.read_cached_key() == ""
+
+
+def test_resolve_cache_path_hardens_whitespace_nul_and_home_dir(tmp_path):
+    module, _ = _load_plugin()
+    assert module.resolve_cache_path(tmp_path, "   ") == str(tmp_path / "muse-code-sub.json")
+    assert module.resolve_cache_path(tmp_path, "bad\x00name") is None
+    assert module.resolve_cache_path(tmp_path, ".", confined=True) is None
+    assert module.resolve_cache_path(tmp_path, str(tmp_path), confined=True) is None
+
+
+def test_malformed_hermes_config_does_not_crash_adapter_or_shared_cache():
+    module, _ = _load_plugin()
+    for broken in (None, [], {"providers": []}, {"providers": {"muse-code": "bad"}}, {"model": []}):
+        config_mod = types.ModuleType("hermes_cli.config")
+        config_mod.load_config = lambda val=broken: val
+        with patch.dict(sys.modules, {"hermes_cli.config": config_mod}), patch.object(
+            module, "_start_adapter"
+        ) as start:
+            start.return_value.base_url = "http://127.0.0.1:43219/v1"
+            assert module._shared_cache_selected() is False
+            assert module._adapter_base_url() == "http://127.0.0.1:43219/v1"
+
+
+def test_adapter_failure_logs_exception_type_without_secrets(tmp_path, monkeypatch, caplog):
+    cache = tmp_path / "muse-code-sub.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-runtime-key"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    module, profiles = _load_plugin()
+    with (
+        caplog.at_level(logging.WARNING, logger=module.logger.name),
+        patch.object(module, "_start_adapter", side_effect=OSError("secret-detail-marker")),
+        pytest.raises(RuntimeError, match="inference blocked"),
+    ):
+        profiles["muse-code"].runtime_base_url(
+            api_key="synthetic-runtime-key", default="", env_url=""
+        )
+    assert "OSError" in caplog.text
+    assert "secret-detail-marker" not in caplog.text
+    assert "synthetic-runtime-key" not in caplog.text
+
+
+def test_fetch_models_drops_malformed_and_duplicate_entries(tmp_path, monkeypatch):
+    cache = tmp_path / "c.json"
+    cache.write_text(json.dumps({"apiKey": "synthetic-catalog-key"}))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(cache))
+    _, registered = _load_plugin()
+    profile = registered["muse-code"]
+    live = [
+        "muse-spark-1.3",
+        None,
+        "",
+        "bad id",
+        "bad\nid",
+        "muse-spark-1.3",
+        "muse-ember-1.1",
+    ]
+    with patch.object(type(profile).__mro__[1], "fetch_models", return_value=live):
+        assert profile.fetch_models(api_key="k") == ["muse-spark-1.3", "muse-ember-1.1"]
+
+
+@pytest.mark.parametrize(
+    "bad_action",
+    [
+        "javascript:alert(1)",
+        "http://example.com/pay",
+        "https://example.com/pay\x1b[31m",
+        "https://example.com/pay\ninjected",
+        "https://user:pass@example.com/pay",
+        "https://example.com/" + "a" * 600,
+    ],
+)
+def test_mint_key_sanitizes_untrusted_payment_action_urls(bad_action):
+    login = _load_login()
+    with patch.object(
+        login, "_request", _request_script({"require_payment": True, "action_url": bad_action})
+    ):
+        with pytest.raises(login.LoginError) as caught:
+            login.mint_key("dca-x")
+    assert str(caught.value) == "Muse Code subscription is required"
+    assert bad_action not in str(caught.value)
+
+
+def test_write_cache_rejects_invalid_api_key_and_preserves_existing(tmp_path):
+    login = _load_login()
+    target = tmp_path / "cache.json"
+    login.write_cache({"apiKey": "synthetic-old"}, target)
+    before = target.read_bytes()
+    for bad in ({}, {"apiKey": None}, {"apiKey": ""}, {"apiKey": "bad\nkey"}):
+        with pytest.raises(ValueError, match="apiKey"):
+            login.write_cache(bad, target)
+    assert target.read_bytes() == before
+    assert target.stat().st_mode & 0o777 == 0o600

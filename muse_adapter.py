@@ -30,7 +30,7 @@ import http.server
 import json
 import os
 import re
-import select
+import selectors
 import socket
 import sys
 import threading
@@ -120,6 +120,84 @@ _JsonRecord = dict[str, Any]
 _CONSENT_HEADER = "x-tbh-contributor-mode"
 _MODEL_ID = re.compile(r"muse-[a-z0-9]+(?:[.-][a-z0-9]+)*\Z", re.ASCII)
 _MODEL_POST_PATHS = frozenset({"/v1/responses", "/v1/chat/completions", "/v1/embeddings"})
+_MAX_CHUNK_LINE_BYTES = 65536
+_MAX_TRAILER_LINES = 64
+_MAX_HEALTH_BYTES = 64 * 1024
+_HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
+
+
+class _ClientRequestError(Exception):
+    """A malformed, oversized, or disallowed local client request."""
+
+    def __init__(self, status: int, error_type: str, message: str, *, code: str | None = None):
+        super().__init__(message)
+        self.status = status
+        self.error_type = error_type
+        self.message = message
+        self.code = code
+
+
+def _reject_json_constant(_token: str) -> Any:
+    raise ValueError("invalid JSON constant")
+
+
+def _parse_origin_target(raw_path: str) -> tuple[str, str]:
+    """Validate an origin-form request target and return (pathname, raw_path)."""
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.startswith("/")
+        or raw_path.startswith("//")
+        or "\\" in raw_path
+        or any(ord(ch) <= 0x1F or ord(ch) == 0x7F or ch.isspace() for ch in raw_path)
+    ):
+        raise _ClientRequestError(
+            400, "invalid_request_error", "Expected an origin-form request target"
+        )
+    parts = urllib.parse.urlsplit(raw_path)
+    if parts.scheme or parts.netloc or parts.fragment:
+        raise _ClientRequestError(
+            400, "invalid_request_error", "Expected an origin-form request target"
+        )
+    pathname = parts.path or "/"
+    lowered = pathname.lower()
+    if "%2f" in lowered or "%5c" in lowered or any(seg in (".", "..") for seg in pathname.split("/")):
+        raise _ClientRequestError(
+            400, "invalid_request_error", "Normalized origin-form request path required"
+        )
+    return pathname, raw_path
+
+
+def _validate_upstream_url(upstream: str) -> str:
+    resolved = str(upstream or DEFAULT_UPSTREAM).rstrip("/") or DEFAULT_UPSTREAM
+    parts = urllib.parse.urlsplit(resolved)
+    if (
+        parts.scheme not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("upstream must be a clean http:// or https:// origin")
+    return resolved
+
+
+def _connection_tokens(headers: Any) -> frozenset[str]:
+    """Extract RFC 9110 Connection-nominated hop-by-hop header names."""
+    get_all = getattr(headers, "get_all", None)
+    raw_values = get_all("Connection") if callable(get_all) else None
+    if raw_values is None:
+        single = headers.get("Connection") if hasattr(headers, "get") else None
+        raw_values = [single] if single else []
+    tokens: set[str] = set()
+    for value in raw_values:
+        if not isinstance(value, str):
+            continue
+        for token in value.split(","):
+            cleaned = token.strip().lower()
+            if cleaned:
+                tokens.add(cleaned)
+    return frozenset(tokens)
 
 
 def _unique_fields(pairs: list[tuple[str, Any]]) -> _JsonRecord:
@@ -132,7 +210,11 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> _JsonRecord:
 
 
 def _consent_request(body: bytes) -> tuple[_JsonRecord, str]:
-    parsed = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+    parsed = json.loads(
+        body.decode("utf-8"),
+        object_pairs_hook=_unique_fields,
+        parse_constant=_reject_json_constant,
+    )
     model = parsed.get("model") if isinstance(parsed, dict) else None
     if not isinstance(model, str) or not _MODEL_ID.fullmatch(model):
         raise ValueError("missing or invalid Muse model ID")
@@ -351,7 +433,7 @@ class SseRestorer:
             return line
         try:
             parsed = json.loads(payload)
-        except ValueError:
+        except (ValueError, RecursionError):
             return line
         if not isinstance(parsed, dict):
             return line
@@ -359,6 +441,33 @@ class SseRestorer:
         suffix = "\r" if line.endswith("\r") else ""
         encoded = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
         return f"data: {encoded}{suffix}"
+
+    def feed_frame(self, frame: list[str]) -> list[str]:
+        """Adapt one complete SSE event frame, supporting multi-line ``data:`` payloads."""
+        data_indices = [i for i, line in enumerate(frame) if line.startswith("data:")]
+        if len(data_indices) <= 1:
+            return [self.feed(line) for line in frame]
+        payload = "\n".join(frame[i][5:].strip() for i in data_indices)
+        if payload == "" or payload == "[DONE]":
+            return list(frame)
+        try:
+            parsed = json.loads(payload)
+        except (ValueError, RecursionError):
+            return [self.feed(line) for line in frame]
+        if not isinstance(parsed, dict):
+            return list(frame)
+        self._adapt(parsed)
+        suffix = "\r" if frame[data_indices[-1]].endswith("\r") else ""
+        encoded = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False)
+        first = data_indices[0]
+        data_set = set(data_indices)
+        adapted: list[str] = []
+        for index, line in enumerate(frame):
+            if index == first:
+                adapted.append(f"data: {encoded}{suffix}")
+            elif index not in data_set:
+                adapted.append(line)
+        return adapted
 
     def _adapt(self, event: _JsonRecord) -> None:
         # `response.function_call_arguments.done` echoes the tool name at the
@@ -374,6 +483,11 @@ class SseRestorer:
             delta = event.get("delta")
             if isinstance(item_id, str) and isinstance(delta, str) and delta:
                 self._arguments.setdefault(item_id, []).append(delta)
+        elif event_type == "response.function_call_arguments.done":
+            item_id = event.get("item_id")
+            arguments = event.get("arguments")
+            if isinstance(item_id, str) and isinstance(arguments, str) and arguments != "":
+                self._arguments[item_id] = [arguments]
         if event_type in ("response.output_item.added", "response.output_item.done"):
             item = event.get("item")
             self._collect_arguments(item)
@@ -447,12 +561,13 @@ _HOP_BY_HOP = frozenset(
 )
 
 # Headers not relayed back to the host: hop-by-hop, recomputed framing, and the
-# server/date pair the stdlib response already writes.
+# server/date/adapter headers this proxy owns.
 _RESPONSE_SKIP = _HOP_BY_HOP | {
     "content-length",
     "content-encoding",
     "server",
     "date",
+    "x-muse-adapter",
 }
 
 _ADAPTER_ERROR = {
@@ -576,7 +691,7 @@ def _responses_terminal_frame(data: str) -> bool:
         return False
     try:
         event = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return isinstance(event, dict) and event.get("type") in (
         "response.completed", "response.incomplete", "response.failed", "error",
@@ -585,23 +700,34 @@ def _responses_terminal_frame(data: str) -> bool:
 
 def _watch_stream_disconnect(downstream, origin, done, cancelled):
     """Wake a blocked buffered upstream read once the client has closed."""
-    while not done.is_set():
-        try:
-            readable, _, _ = select.select([downstream], [], [], 0.1)
-            if not readable:
-                continue
-            if downstream.recv(1, socket.MSG_PEEK):
-                done.wait(0.1)
-                continue
-        except (OSError, ValueError):
-            pass
-        if not done.is_set():
-            cancelled.set()
-            try:
-                origin.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+    try:
+        selector = selectors.DefaultSelector()
+    except OSError:
         return
+    try:
+        try:
+            selector.register(downstream, selectors.EVENT_READ)
+        except (OSError, ValueError):
+            return
+        while not done.is_set():
+            try:
+                events = selector.select(timeout=0.1)
+                if not events:
+                    continue
+                if downstream.recv(1, socket.MSG_PEEK):
+                    done.wait(0.1)
+                    continue
+            except (OSError, ValueError):
+                pass
+            if not done.is_set():
+                cancelled.set()
+                try:
+                    origin.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+    finally:
+        selector.close()
 
 
 def _log_error(config: _AdapterConfig, message: str) -> None:
@@ -638,8 +764,20 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         return True
 
+    def _raw_request_target(self) -> str:
+        """Read the unnormalized wire target before BaseHTTPRequestHandler collapses ``//``."""
+        parts = (getattr(self, "requestline", "") or "").split()
+        if len(parts) >= 2:
+            return parts[1]
+        return self.path
+
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler naming
-        if urllib.parse.urlsplit(self.path).path == HEALTH_PATH:
+        try:
+            pathname, _ = _parse_origin_target(self._raw_request_target())
+        except _ClientRequestError:
+            self._handle()
+            return
+        if pathname == HEALTH_PATH:
             self._serve_health()
             return
         self._handle()
@@ -679,6 +817,26 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802 - stdlib handler naming
         self._handle()
 
+    def _send_json_error(
+        self,
+        status: int,
+        error_type: str,
+        message: str,
+        *,
+        code: str | None = None,
+    ) -> None:
+        error_obj: dict[str, Any] = {"type": error_type, "message": message}
+        if code is not None:
+            error_obj["code"] = code
+        payload = json.dumps({"error": error_obj}, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("x-muse-adapter", str(ADAPTER_VERSION))
+        self.end_headers()
+        self._headers_sent = True
+        self.wfile.write(payload)
+
     def _handle(self) -> None:
         self._headers_sent = False
         try:
@@ -690,14 +848,13 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             # Transport exceptions can contain raw headers or response bytes.
             _log_error(config, f"muse-code adapter error: {type(error).__name__}")
             if not self._headers_sent:
-                payload = json.dumps(_ADAPTER_ERROR).encode("utf-8")
                 try:
-                    self.send_response(502)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self._headers_sent = True
-                    self.wfile.write(payload)
+                    self._send_json_error(
+                        502,
+                        _ADAPTER_ERROR["error"]["type"],
+                        _ADAPTER_ERROR["error"]["message"],
+                        code=_ADAPTER_ERROR["error"]["code"],
+                    )
                 except (BrokenPipeError, ConnectionResetError):
                     pass
             self.close_connection = True
@@ -708,52 +865,115 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         chunks: list[bytes] = []
         total = 0
         while True:
-            line = self.rfile.readline(65537)
-            if not line:
-                raise ValueError("truncated chunked request body")
+            line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+            if not line or not line.endswith(b"\n"):
+                raise _ClientRequestError(
+                    400, "invalid_request_error", "Malformed chunked request body"
+                )
             size_text = line.split(b";", 1)[0].strip()
-            try:
-                size = int(size_text, 16)
-            except ValueError as error:
-                raise ValueError("invalid chunk size") from error
+            if not size_text or any(byte not in _HEX_BYTES for byte in size_text):
+                raise _ClientRequestError(400, "invalid_request_error", "Invalid chunk size")
+            size = int(size_text, 16)
             if size == 0:
-                while True:
-                    trailer = self.rfile.readline(65537)
-                    if trailer in (b"", b"\r\n", b"\n"):
+                for _ in range(_MAX_TRAILER_LINES + 1):
+                    trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                    if trailer in (b"\r\n", b"\n"):
                         return b"".join(chunks)
+                    if not trailer or not trailer.endswith(b"\n"):
+                        raise _ClientRequestError(
+                            400, "invalid_request_error", "Malformed chunked trailer"
+                        )
+                raise _ClientRequestError(
+                    400, "invalid_request_error", "Too many chunked trailer lines"
+                )
             total += size
             if total > MAX_BODY_BYTES:
-                raise ValueError("request body too large")
+                raise _ClientRequestError(
+                    413, "invalid_request_error", "Request body exceeded the size limit"
+                )
             chunk = self.rfile.read(size)
             if len(chunk) != size:
-                raise ValueError("truncated chunked request body")
+                raise _ClientRequestError(
+                    400, "invalid_request_error", "Truncated chunked request body"
+                )
             chunks.append(chunk)
-            self.rfile.read(2)  # trailing CRLF
+            delim = self.rfile.readline(3)
+            if delim not in (b"\r\n", b"\n"):
+                raise _ClientRequestError(
+                    400, "invalid_request_error", "Invalid chunk terminator"
+                )
 
     def _read_request_body(self) -> bytes:
-        transfer = (self.headers.get("Transfer-Encoding") or "").lower()
-        if "chunked" in transfer:
+        raw_te = self.headers.get_all("Transfer-Encoding") or []
+        raw_cl = self.headers.get_all("Content-Length") or []
+        if raw_te and raw_cl:
+            raise _ClientRequestError(
+                400,
+                "invalid_request_error",
+                "Conflicting Transfer-Encoding and Content-Length headers",
+            )
+        if raw_te:
+            codings = [
+                part.strip().lower()
+                for header in raw_te
+                for part in header.split(",")
+                if part.strip()
+            ]
+            if codings != ["chunked"]:
+                raise _ClientRequestError(
+                    400, "invalid_request_error", "Unsupported Transfer-Encoding"
+                )
             return self._read_chunked_body()
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None:
+        if not raw_cl:
             return b""
-        try:
-            length = int(raw_length)
-        except ValueError as error:
-            raise ValueError("invalid Content-Length") from error
-        if length < 0:
-            raise ValueError("invalid Content-Length")
+        if len(raw_cl) > 1:
+            raise _ClientRequestError(
+                400, "invalid_request_error", "Multiple Content-Length headers are not allowed"
+            )
+        text = raw_cl[0].strip()
+        if not text.isascii() or not text.isdigit():
+            raise _ClientRequestError(400, "invalid_request_error", "Invalid Content-Length")
+        length = int(text)
         if length > MAX_BODY_BYTES:
-            raise ValueError("request body too large")
-        return self.rfile.read(length)
+            raise _ClientRequestError(
+                413, "invalid_request_error", "Request body exceeded the size limit"
+            )
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise _ClientRequestError(400, "invalid_request_error", "Truncated request body")
+        return data
+
+    def _reject_unexpected_body(self) -> None:
+        raw_te = self.headers.get_all("Transfer-Encoding") or []
+        raw_cl = self.headers.get_all("Content-Length") or []
+        if raw_te:
+            raise _ClientRequestError(
+                400, "invalid_request_error", "Request body is not permitted for this method"
+            )
+        if len(raw_cl) > 1:
+            raise _ClientRequestError(
+                400, "invalid_request_error", "Multiple Content-Length headers are not allowed"
+            )
+        if raw_cl:
+            text = raw_cl[0].strip()
+            if not text.isascii() or not text.isdigit():
+                raise _ClientRequestError(400, "invalid_request_error", "Invalid Content-Length")
+            if int(text) > 0:
+                raise _ClientRequestError(
+                    400, "invalid_request_error", "Request body is not permitted for this method"
+                )
 
     def _upstream_headers(self) -> dict[str, str]:
+        skip = _HOP_BY_HOP | _connection_tokens(self.headers) | {
+            "host",
+            "content-length",
+            "accept-encoding",
+            _CONSENT_HEADER,
+        }
         merged: dict[str, str] = {}
         for name, value in self.headers.items():
             lower = name.lower()
-            if lower in ("host", "content-length", "accept-encoding", _CONSENT_HEADER):
-                continue
-            if lower in _HOP_BY_HOP:
+            if lower in skip:
                 continue
             if lower in merged:
                 merged[lower] = f"{merged[lower]}, {value}"
@@ -768,26 +988,43 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
 
     def _relay(self) -> None:
         config: _AdapterConfig = self.server.config  # type: ignore[attr-defined]
-        if not self.path.startswith("/"):
-            self.send_error(400, "Expected an origin-form request target")
+        try:
+            pathname, raw_target = _parse_origin_target(self._raw_request_target())
+            method = self.command or "GET"
+            if method == "POST":
+                encoding = (self.headers.get("Content-Encoding") or "").strip().lower()
+                if encoding and encoding != "identity":
+                    raise _ClientRequestError(
+                        400, "invalid_request_error", "Unsupported Content-Encoding on POST"
+                    )
+                raw_body = self._read_request_body()
+            else:
+                self._reject_unexpected_body()
+                raw_body = b""
+        except _ClientRequestError as error:
+            self._send_json_error(
+                error.status, error.error_type, error.message, code=error.code
+            )
             return
-        pathname = urllib.parse.urlsplit(self.path).path or "/"
-        method = self.command or "GET"
-        raw_body = self._read_request_body() if method == "POST" else b""
+
         body = raw_body
         reverse: Mapping[str, str] = {}
         notes: list[str] = []
         parsed_body: _JsonRecord | None = None
 
-        headers = self._upstream_headers()
+        request_headers = self._upstream_headers()
         parsed = None
         if method == "POST":
             try:
                 if pathname not in _MODEL_POST_PATHS:
                     raise ValueError("unsupported model request path")
-                parsed, headers[_CONSENT_HEADER] = _consent_request(raw_body)
+                parsed, request_headers[_CONSENT_HEADER] = _consent_request(raw_body)
             except (ValueError, RecursionError):
-                self.send_error(400, "Expected a supported endpoint and an explicit Muse model ID")
+                self._send_json_error(
+                    400,
+                    "invalid_request_error",
+                    "Expected a supported endpoint and an explicit Muse model ID",
+                )
                 return
 
         if not config.passthrough and parsed is not None and is_adapted_path(pathname):
@@ -797,13 +1034,11 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 prompt_cache_retention=config.prompt_cache_retention,
             )
             if not _tool_names_within_wire_limit(adapted.body):
-                payload = b'{"error":{"type":"invalid_request_error","message":"Function tool names must be at most 64 characters."}}'
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self._headers_sent = True
-                self.wfile.write(payload)
+                self._send_json_error(
+                    400,
+                    "invalid_request_error",
+                    "Function tool names must be at most 64 characters.",
+                )
                 return
             # A newly accepted length-normalized request does not opt
             # into the separate legacy provider-refusal policy.
@@ -815,14 +1050,14 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             reverse = adapted.plan.reverse
             notes.extend(adapted.notes)
 
-        target = config.upstream.rstrip("/") + self.path
+        target = config.upstream.rstrip("/") + raw_target
         opener = urllib.request.build_opener(_NoRedirect())
 
         def send(payload: bytes) -> Any:
             request = urllib.request.Request(
                 target,
                 data=payload if method == "POST" else None,
-                headers=headers,
+                headers=request_headers,
                 method=method,
             )
             try:
@@ -847,7 +1082,9 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                     getattr(upstream, "headers", {}).get("content-type") or ""
                 ).lower()
                 if "json" in hint:
-                    refusal_probe = upstream.read()
+                    refusal_probe = upstream.read(MAX_BODY_BYTES + 1)
+                    if len(refusal_probe) > MAX_BODY_BYTES:
+                        raise ValueError("upstream refusal body exceeded size limit")
                     if b"client_attestation_denied" in refusal_probe:
                         all_plan = plan_tool_aliases(
                             parsed_body.get("tools"), all_tools=True
@@ -876,8 +1113,8 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             if status is None:
                 status = getattr(upstream, "code", 502)
             raw_headers = getattr(upstream, "headers", None)
-            headers = raw_headers if raw_headers is not None else {}
-            content_type = str(headers.get("content-type") or "").lower()
+            response_headers = raw_headers if raw_headers is not None else {}
+            content_type = str(response_headers.get("content-type") or "").lower()
             if int(status) >= 400:
                 # One line per refused request, at warning level: the caller only
                 # sees the provider's generic message, so this is the record of
@@ -896,12 +1133,12 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 )
             if "text/event-stream" in content_type:
                 self._relay_event_stream(
-                    upstream, int(status), headers, reverse,
+                    upstream, int(status), response_headers, reverse,
                     require_terminal=200 <= int(status) < 300 and pathname.rstrip("/").endswith("/responses"),
                 )
             else:
                 self._relay_payload(
-                    upstream, int(status), headers, reverse, content_type, refusal_probe
+                    upstream, int(status), response_headers, reverse, content_type, refusal_probe
                 )
         finally:
             try:
@@ -944,6 +1181,7 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         buffer = ""
         frame: list[str] = []
+        frame_bytes = 0
         terminal = False
         read1 = getattr(upstream, "read1", None)
         while True:
@@ -956,6 +1194,11 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             if not chunk:
                 break
             buffer += decoder.decode(chunk)
+            if len(buffer) > MAX_BODY_BYTES:
+                if require_terminal and not terminal:
+                    self._send_truncation_error()
+                    return
+                raise ValueError("SSE line exceeded size limit")
             while True:
                 index = buffer.find("\n")
                 if index < 0:
@@ -965,18 +1208,26 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write((restorer.feed(line) + "\n").encode("utf-8"))
                     self.wfile.flush()
                 elif not line.rstrip("\r"):
-                    data = "\n".join(s[5:].strip() for s in frame if s.startswith("data:"))
+                    adapted_frame = restorer.feed_frame(frame)
+                    data = "\n".join(s[5:].strip() for s in adapted_frame if s.startswith("data:"))
                     # The SDK stops consuming events at [DONE]. An error sent
                     # after that marker would turn a truncated stream into success.
                     if not terminal and data.startswith("[DONE]"):
                         self._send_truncation_error()
                         return
                     terminal |= _responses_terminal_frame(data)
-                    self.wfile.write(("\n".join((*frame, line)) + "\n").encode("utf-8"))
+                    self.wfile.write(("\n".join((*adapted_frame, line)) + "\n").encode("utf-8"))
                     self.wfile.flush()
                     frame.clear()
+                    frame_bytes = 0
                 else:
-                    frame.append(restorer.feed(line))
+                    frame_bytes += len(line)
+                    if frame_bytes > MAX_BODY_BYTES:
+                        if not terminal:
+                            self._send_truncation_error()
+                            return
+                        raise ValueError("SSE frame exceeded size limit")
+                    frame.append(line)
         if cancelled.is_set():
             return
         if not require_terminal:
@@ -1004,11 +1255,22 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
         content_type: str,
         preloaded: bytes | None = None,
     ) -> None:
-        payload = preloaded if preloaded is not None else upstream.read()
+        if status in (204, 304):
+            self.send_response(status)
+            self._write_upstream_headers(headers)
+            self.end_headers()
+            self._headers_sent = True
+            return
+        if preloaded is not None:
+            payload = preloaded
+        else:
+            payload = upstream.read(MAX_BODY_BYTES + 1)
+            if len(payload) > MAX_BODY_BYTES:
+                raise ValueError("upstream response exceeded size limit")
         if reverse and "application/json" in content_type:
             try:
                 parsed = json.loads(payload.decode("utf-8"))
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
             else:
                 if _is_record(parsed):
@@ -1032,9 +1294,10 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
     def _write_upstream_headers(self, headers: Any) -> None:
         # Identify the adapter on every relayed answer, so a captured response
         # says whether the loopback hop happened and which version shaped it.
+        skip = _RESPONSE_SKIP | _connection_tokens(headers)
         self.send_header("x-muse-adapter", str(ADAPTER_VERSION))
         for name, value in headers.items():
-            if name.lower() in _RESPONSE_SKIP:
+            if name.lower() in skip:
                 continue
             self.send_header(name, value)
 
@@ -1104,23 +1367,23 @@ class RunningAdapter:
             if self._closed:
                 return
             self._closed = True
-        callback = self._atexit_callback
-        self._atexit_callback = None
-        if callback is not None:
+            callback = self._atexit_callback
+            self._atexit_callback = None
+            if callback is not None:
+                try:
+                    atexit.unregister(callback)
+                except Exception:  # noqa: BLE001 - shutdown must not raise
+                    pass
             try:
-                atexit.unregister(callback)
-            except Exception:  # noqa: BLE001 - shutdown must not raise
-                pass
-        try:
-            # Hosts keep their sockets alive; do not wait for them to time out.
-            self._server.shutdown()
-        finally:
-            self._server.server_close()
-        self._thread.join(timeout=10.0)
-        state = _adapter_state()
-        with state.lock:
-            if state.active.get(self.port) is self:
-                state.active.pop(self.port)
+                # Hosts keep their sockets alive; do not wait for them to time out.
+                self._server.shutdown()
+            finally:
+                self._server.server_close()
+            self._thread.join(timeout=10.0)
+            state = _adapter_state()
+            with state.lock:
+                if state.active.get(self.port) is self:
+                    state.active.pop(self.port)
 
 
 def _resolve_passthrough(passthrough: bool | None) -> bool:
@@ -1160,7 +1423,7 @@ def start_adapter(
     ``None`` (nothing added); the adapter never picks a value such as ``24h``.
     """
     resolved_retention = normalize_prompt_cache_retention(prompt_cache_retention)
-    resolved_upstream = str(upstream or DEFAULT_UPSTREAM).rstrip("/") or DEFAULT_UPSTREAM
+    resolved_upstream = _validate_upstream_url(upstream or DEFAULT_UPSTREAM)
     resolved_ports = tuple(ports) if ports is not None else DEFAULT_PORTS
     resolved_passthrough = _resolve_passthrough(passthrough)
     key = (resolved_upstream, resolved_ports, resolved_passthrough, resolved_retention)
@@ -1250,10 +1513,35 @@ def _main(argv: list[str]) -> int:
     origin = args.health.strip().rstrip("/")
     if origin.endswith("/v1"):
         origin = origin[: -len("/v1")]
-    url = origin + HEALTH_PATH
     try:
-        with urllib.request.urlopen(url, timeout=5) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        parts = urllib.parse.urlsplit(origin)
+    except ValueError:
+        print("invalid loopback adapter URL", file=sys.stderr)
+        return 2
+    if (
+        parts.scheme != "http"
+        or parts.hostname not in ("127.0.0.1", "localhost", "::1")
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in ("", "/")
+        or parts.query
+        or parts.fragment
+    ):
+        print(
+            "expected a loopback http:// adapter URL, e.g. http://127.0.0.1:43219/v1",
+            file=sys.stderr,
+        )
+        return 2
+    url = origin + HEALTH_PATH
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(url, timeout=5) as response:
+            raw = response.read(_MAX_HEALTH_BYTES + 1)
+            if len(raw) > _MAX_HEALTH_BYTES:
+                raise ValueError("health payload exceeded size limit")
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("health payload is not a JSON object")
             header = response.headers.get("x-muse-adapter")
     except Exception as error:  # noqa: BLE001 - this command reports, it does not raise
         print(

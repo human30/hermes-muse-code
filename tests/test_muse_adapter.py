@@ -1307,3 +1307,333 @@ def test_the_health_cli_reports_a_dead_port_instead_of_raising():
 
     assert completed.returncode == 1
     assert "no Muse Code adapter answered" in completed.stderr
+
+
+def _raw_http_exchange(port, raw_request):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(raw_request)
+        sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            chunks.append(piece)
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("iso-8859-1").splitlines()
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers.setdefault(name.strip().lower(), []).append(value.strip())
+    return status, headers, body
+
+
+def test_proxy_rejects_scheme_relative_and_unnormalized_request_targets():
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"ok": True}))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    payload = b'{"model":"muse-ember-1.1"}'
+    try:
+        for req in (
+            (
+                b"POST //attacker.test/v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                + payload
+            ),
+            b"GET //attacker.test/__muse_adapter/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            (
+                b"POST /v1/../v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                + payload
+            ),
+            (
+                b"POST /v1/responses%2fextra HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+                + payload
+            ),
+            b"GET /v1/models#fragment HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        ):
+            status, headers, body = _raw_http_exchange(running.port, req)
+            assert status == 400
+            assert headers.get("x-muse-adapter") == [str(adapter.ADAPTER_VERSION)]
+            assert "application/json" in headers.get("content-type", [""])[0]
+            assert json.loads(body)["error"]["type"] == "invalid_request_error"
+        assert upstream.requests == []
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_proxy_rejects_malformed_request_framing_and_oversized_bodies(monkeypatch):
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {"ok": True}))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        bad_requests = [
+            # Negative chunk size must fail closed with 400 instead of reading unbounded bytes.
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"-1\r\nabc\r\n0\r\n\r\n"
+            ),
+            # Conflicting Transfer-Encoding and Content-Length.
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Content-Length: 2\r\n\r\n"
+                b"0\r\n\r\n"
+            ),
+            # Duplicate Content-Length headers.
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 2\r\n"
+                b"Content-Length: 2\r\n\r\n{}"
+            ),
+            # Signed non-digit Content-Length.
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: +2\r\n\r\n{}"
+            ),
+            # Truncated Content-Length body.
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 50\r\n\r\n"
+                b'{"model":"muse-ember-1.1"}'
+            ),
+            # Unsupported Content-Encoding on POST.
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Encoding: gzip\r\n"
+                b"Content-Length: 26\r\n\r\n"
+                b'{"model":"muse-ember-1.1"}'
+            ),
+            # Non-POST method carrying a body cannot smuggle inference payloads.
+            (
+                b"PUT /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 26\r\n\r\n"
+                b'{"model":"muse-ember-1.1"}'
+            ),
+            # Non-standard JSON constant (NaN).
+            (
+                b"POST /v1/responses HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 43\r\n\r\n"
+                b'{"model":"muse-ember-1.1","temperature":NaN}'
+            ),
+        ]
+        for raw_req in bad_requests:
+            status, headers, body = _raw_http_exchange(running.port, raw_req)
+            assert status == 400
+            assert headers.get("x-muse-adapter") == [str(adapter.ADAPTER_VERSION)]
+            assert json.loads(body)["error"]["type"] == "invalid_request_error"
+
+        monkeypatch.setattr(adapter, "MAX_BODY_BYTES", 64)
+        oversized = (
+            b"POST /v1/responses HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Length: 100\r\n\r\n"
+            + b"x" * 100
+        )
+        status, headers, body = _raw_http_exchange(running.port, oversized)
+        assert status == 413
+        assert headers.get("x-muse-adapter") == [str(adapter.ADAPTER_VERSION)]
+        assert json.loads(body)["error"]["type"] == "invalid_request_error"
+        assert upstream.requests == []
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_sse_restores_multiline_data_frames_and_arguments_done_fallback():
+    restorer = adapter.SseRestorer({"client_bash": "bash"})
+    restorer.feed(
+        _sse_line(
+            {
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_done_only",
+                "name": "client_bash",
+                "arguments": '{"cmd":"pwd"}',
+            }
+        )
+    )
+    repaired = restorer.feed(
+        _sse_line(
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_done_only",
+                    "name": "client_bash",
+                    "arguments": "",
+                },
+            }
+        )
+    )
+    parsed = json.loads(repaired[5:])
+    assert parsed["item"]["name"] == "bash"
+    assert parsed["item"]["arguments"] == '{"cmd":"pwd"}'
+
+    # End-to-end multi-line SSE data frame through the proxy.
+    def respond(_record, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        handler.wfile.write(
+            b'event: response.function_call_arguments.done\n'
+            b'data: {"type":"response.function_call_arguments.done",\n'
+            b'data: "item_id":"fc_ml","name":"client_bash","arguments":"{\\"ok\\":true}"}\n\n'
+            b'event: response.completed\n'
+            b'data: {"type":"response.completed","response":{"output":[\n'
+            b'data: {"type":"function_call","id":"fc_ml","name":"client_bash","arguments":""}]}}\n\n'
+        )
+        handler.wfile.flush()
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with _post(running.base_url + "/responses", {"tools": [tool("bash")], "stream": True}) as resp:
+            raw = resp.read()
+        events = _events_of(raw)
+        assert [e["type"] for e in events] == [
+            "response.function_call_arguments.done",
+            "response.completed",
+        ]
+        assert events[0]["name"] == "bash"
+        assert events[1]["response"]["output"][0]["name"] == "bash"
+        assert events[1]["response"]["output"][0]["arguments"] == '{"ok":true}'
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_proxy_strips_connection_hop_headers_and_prevents_adapter_header_spoofing():
+    def respond(_record, handler):
+        payload = b'{"ok":true}'
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.send_header("x-muse-adapter", "999")
+        handler.send_header("Connection", "x-upstream-hop")
+        handler.send_header("x-upstream-hop", "drop-upstream")
+        handler.end_headers()
+        handler.wfile.write(payload)
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    client = http.client.HTTPConnection("127.0.0.1", running.port, timeout=5)
+    try:
+        client.request(
+            "POST",
+            "/v1/responses",
+            body=json.dumps({"model": "muse-ember-1.1"}).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer LLM|sentinel",
+                "Connection": "x-client-hop",
+                "x-client-hop": "drop-client",
+            },
+        )
+        with client.getresponse() as resp:
+            assert resp.status == 200
+            assert resp.headers.get_all("x-muse-adapter") == [str(adapter.ADAPTER_VERSION)]
+            assert resp.headers.get("x-upstream-hop") is None
+            assert json.loads(resp.read()) == {"ok": True}
+        assert "x-client-hop" not in upstream.requests[0]["headers"]
+    finally:
+        client.close()
+        running.close()
+        upstream.close()
+
+
+def test_proxy_handles_204_and_rejects_oversized_upstream_payload(monkeypatch):
+    def respond(record, handler):
+        if record["method"] == "GET":
+            handler.send_response(204)
+            handler.end_headers()
+            return
+        big = b"x" * 2048
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(big)))
+        handler.end_headers()
+        handler.wfile.write(big)
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with urllib.request.urlopen(running.base_url + "/models", timeout=5) as resp:
+            assert resp.status == 204
+            assert resp.read() == b""
+        monkeypatch.setattr(adapter, "MAX_BODY_BYTES", 512)
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _post(running.base_url + "/responses", {})
+        with caught.value as resp:
+            assert resp.code == 502
+            assert resp.headers.get("x-muse-adapter") == [str(adapter.ADAPTER_VERSION)][0]
+            assert json.load(resp)["error"]["code"] == "muse_code_adapter_error"
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_stream_disconnect_watcher_handles_registration_error_without_killing_stream():
+    done = threading.Event()
+    cancelled = threading.Event()
+
+    class _FakeOrigin:
+        def __init__(self):
+            self.shutdown_called = False
+
+        def shutdown(self, _how):
+            self.shutdown_called = True
+
+    class _BadSocket:
+        def fileno(self):
+            return -1
+
+    origin = _FakeOrigin()
+    adapter._watch_stream_disconnect(_BadSocket(), origin, done, cancelled)
+    assert not cancelled.is_set()
+    assert not origin.shutdown_called
+
+
+def test_start_adapter_rejects_invalid_upstream_and_health_cli_enforces_loopback(monkeypatch):
+    for bad in ("file:///etc/passwd", "https://user:pass@api.meta.ai", "https://api.meta.ai?x=1"):
+        with pytest.raises(ValueError, match="upstream"):
+            adapter.start_adapter(upstream=bad, ports=(0,))
+
+    for bad_url in ("https://example.invalid/v1", "file:///etc/passwd", "http://127.0.0.1:43219/other"):
+        completed = subprocess.run(
+            [sys.executable, str(ADAPTER_FILE), "--health", bad_url],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert completed.returncode == 2
+
+    running = adapter.start_adapter(ports=(0,))
+    try:
+        env = dict(os.environ, HTTP_PROXY="http://127.0.0.1:1", http_proxy="http://127.0.0.1:1")
+        completed = subprocess.run(
+            [sys.executable, str(ADAPTER_FILE), "--health", running.base_url],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert json.loads(completed.stdout)["port"] == running.port
+    finally:
+        running.close()

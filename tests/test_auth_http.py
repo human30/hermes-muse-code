@@ -388,3 +388,40 @@ def test_main_keyboard_interrupt_cancels(login, tmp_path, monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(LOGIN_FILE.parent))
     assert login.main(["--cache", str(tmp_path / "c.json")], open_browser=False) == 130
     assert "cancelled" in capsys.readouterr().err
+
+
+def test_login_sends_identity_accept_encoding_and_rejects_ambiguous_length_and_nan(login, server):
+    seen_encoding = []
+
+    def ok_reply(handler):
+        seen_encoding.append(handler.headers.get("Accept-Encoding"))
+        _json_reply(handler, {"ok": 1})
+
+    httpd = server(ok_reply)
+    assert login._post_form(_url(httpd), {}) == ({"ok": 1}, 200)
+    assert seen_encoding == ["identity"]
+
+    def duplicate_cl(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", "2")
+        handler.send_header("Content-Length", "4")
+        handler.end_headers()
+        handler.wfile.write(b"{}")
+
+    with pytest.raises(login.LoginError, match="ambiguous Content-Length"):
+        login._post_form(_url(server(duplicate_cl)), {})
+
+    def nan_reply(handler):
+        raw = b'{"interval":NaN}'
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(raw)))
+        handler.end_headers()
+        handler.wfile.write(raw)
+
+    with pytest.raises(login.LoginError, match="invalid JSON"):
+        login._post_form(_url(server(nan_reply)), {})
+
+    for bad_interval, bad_expires in ((float("nan"), 60), (-1, 60), (5, float("inf")), (5, -1)):
+        with pytest.raises(login.LoginError, match="timing"):
+            login.poll_token("dev", bad_interval, bad_expires)

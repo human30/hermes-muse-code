@@ -24,6 +24,7 @@ The Hermes imports are guarded: outside the Hermes runtime (pytest
 collection, linters) the module stays importable and registers nothing.
 """
 
+import hmac
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ CREDENTIALS_ENV_VAR = "MUSE_CODE_SUB_CREDENTIALS"
 CREDENTIALS_FILENAME = "muse-code-sub.json"
 # Direct catalog endpoint; inference must pass through the consent adapter.
 DEFAULT_BASE_URL = "https://api.meta.ai/v1"
+_MAX_CACHE_BYTES = 64 * 1024
 
 try:
     from providers import register_provider
@@ -120,13 +122,35 @@ def _cache_key(blob) -> str:
     return key.strip() if isinstance(key, str) else ""
 
 
+def _muse_code_settings(config) -> dict:
+    if not isinstance(config, dict):
+        return {}
+    providers = config.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    settings = providers.get("muse-code")
+    return settings if isinstance(settings, dict) else {}
+
+
 def _shared_cache_selected() -> bool:
     try:
         from hermes_cli.config import load_config
     except ImportError:
         return False
-    settings = (load_config().get("providers") or {}).get("muse-code") or {}
-    return isinstance(settings, dict) and settings.get("shared_credential_cache") == "root-device-cache"
+    return _muse_code_settings(load_config()).get("shared_credential_cache") == "root-device-cache"
+
+
+def _read_bounded_json_fd(fd: int):
+    try:
+        fh = os.fdopen(fd, encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        raw = fh.read(_MAX_CACHE_BYTES + 1)
+    if len(raw) > _MAX_CACHE_BYTES:
+        return None
+    return json.loads(raw)
 
 
 def _read_root_device_cache(home: Path) -> str:
@@ -137,11 +161,15 @@ def _read_root_device_cache(home: Path) -> str:
         return ""
     path = get_default_hermes_root(home=home) / CREDENTIALS_FILENAME
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, encoding="utf-8") as fh:
-        info = os.fstat(fh.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+            os.close(fd)
             return ""
-        return _cache_key(json.load(fh))
+    except Exception:
+        os.close(fd)
+        raise
+    return _cache_key(_read_bounded_json_fd(fd))
 
 
 def read_cached_key() -> str:
@@ -150,10 +178,30 @@ def read_cached_key() -> str:
         path = default_credentials_path()
         if path is None:
             return ""
-        with open(path, encoding="utf-8") as fh:
-            if os.fstat(fh.fileno()).st_nlink != 1:
+        if hasattr(os, "O_NOFOLLOW"):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    os.close(fd)
+                    return ""
+            except Exception:
+                os.close(fd)
+                raise
+            blob = _read_bounded_json_fd(fd)
+        else:
+            pre = os.lstat(path)
+            if not stat.S_ISREG(pre.st_mode) or pre.st_nlink != 1:
                 return ""
-            blob = json.load(fh)
+            with open(path, encoding="utf-8") as fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return ""
+                raw = fh.read(_MAX_CACHE_BYTES + 1)
+                if len(raw) > _MAX_CACHE_BYTES:
+                    return ""
+                blob = json.loads(raw)
     except (OSError, ValueError, RuntimeError):
         return ""
     return _cache_key(blob)
@@ -202,8 +250,8 @@ def _adapter_base_url() -> str:
         pass
     else:
         config = load_config()
-        saved_port = _saved_adapter_port(config.get("model"))
-        settings = (config.get("providers") or {}).get("muse-code") or {}
+        saved_port = _saved_adapter_port(config.get("model") if isinstance(config, dict) else None)
+        settings = _muse_code_settings(config)
         value = settings.get("prompt_cache_retention")
         if value in ("in_memory", "24h"):
             retention = value
@@ -214,11 +262,19 @@ def _adapter_base_url() -> str:
             log=logger.debug, error_log=logger.warning, prompt_cache_retention=retention,
             required_port=saved_port,
         )
-    except Exception:
+    except Exception as error:
         if saved_port is not None:
+            logger.warning(
+                "Saved Muse Code adapter port unavailable (%s); inference blocked",
+                type(error).__name__,
+            )
             raise RuntimeError(
                 "Cannot bind the saved Muse Code adapter port. Clear model.base_url and restart Hermes."
             ) from None
+        logger.warning(
+            "Muse Code consent adapter unavailable (%s); inference blocked",
+            type(error).__name__,
+        )
         raise RuntimeError("Muse Code consent adapter unavailable; inference blocked") from None
     return adapter.base_url
 
@@ -340,7 +396,7 @@ if _HERMES_AVAILABLE:
         ) -> str | None:
             """Start the adapter only when resolving an owned inference key."""
             owned, _ = self.resolve_api_key_secret()
-            if not owned or api_key != owned:
+            if not owned or not isinstance(api_key, str) or not hmac.compare_digest(api_key, owned):
                 raise RuntimeError("Muse Code inference requires a profile-owned credential")
             return _adapter_base_url()
 
@@ -382,12 +438,18 @@ if _HERMES_AVAILABLE:
             )
             if live is None:
                 return None
-            return [
-                m
-                for m in live
-                if not m.startswith(self._NON_CHAT_PREFIXES)
-                and m.removesuffix("-contributor") not in self._UNAVAILABLE_SPARK
-            ]
+            return list(
+                dict.fromkeys(
+                    m
+                    for m in live
+                    if isinstance(m, str)
+                    and m
+                    and m.isprintable()
+                    and not any(c.isspace() for c in m)
+                    and not m.startswith(self._NON_CHAT_PREFIXES)
+                    and m.removesuffix("-contributor") not in self._UNAVAILABLE_SPARK
+                )
+            )
 
         def supported_reasoning_efforts(self, model):
             if model in _EMBER_CAPABILITIES:
