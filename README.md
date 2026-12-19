@@ -18,15 +18,10 @@ It derives from [TheStreamCode/hermes-muse-code](https://github.com/TheStreamCod
 
 ## Verification status
 
-The [diagnostics merge (`47978cb`)](https://github.com/human30/hermes-muse-code/commit/47978cb8e5b8f56f6813cb95a8b416b6f531e925)
-passed 105 local unit tests, seven integration tests each on the minimum (`v0.23.6`) and recent
-Hermes pins, the plugin validator, and Ruff. The checks used synthetic credentials and loopback
-servers; no live Meta login, inference, or deployment was performed.
-
-Hosted checks for that merge were awaiting maintainer approval at the time of review, before any
-jobs started. See [unit and validation](https://github.com/human30/hermes-muse-code/actions/runs/48157490147),
-[Hermes integration](https://github.com/human30/hermes-muse-code/actions/runs/48157489839), and
-[markdown lint](https://github.com/human30/hermes-muse-code/actions/runs/48157489815) for their current status.
+Automated workflows on `main` run the hermetic offline unit suite, plugin admission validation,
+Ruff, markdownlint, and Hermes integration tests against both the minimum (`v0.23.6`) and recent
+pinned Hermes revisions. All checks use synthetic credentials and loopback servers; no live Meta
+login, inference, or deployment is performed.
 
 ## Features
 

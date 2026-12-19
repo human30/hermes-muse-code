@@ -116,8 +116,10 @@ retry is logged as `gate refused; retried with all N tools aliased`.
    the `tools` echo of the response object, the top-level `name` of
    `response.function_call_arguments.done`, and the `output` array of a non-streaming JSON body.
 2. If an authoritative `output_item.done` or completed item carries an empty `arguments`, the
-   value accumulated from `response.function_call_arguments.delta` events is written back.
-3. SSE is relayed line by line and flushed per line; responses are never buffered.
+   value accumulated from `response.function_call_arguments.delta` or
+   `response.function_call_arguments.done` events is written back.
+3. SSE is relayed line by line and flushed per line (with multi-line `data:` frames restored on
+   Responses streams); responses are never buffered.
 
 ## Transport rules
 
@@ -126,9 +128,13 @@ retry is logged as `gate refused; retried with all N tools aliased`.
 - The provider base URL becomes `http://127.0.0.1:<port>/v1`.
 - `Authorization` is forwarded unchanged; the adapter never reads, stores or logs credentials,
   request bodies or response bodies.
-- The adapter accepts origin-form requests. It checks consent on Responses, Chat completions,
-  and embeddings POSTs and rejects other POST paths. `GET /v1/models` remains available.
-  Upstream redirects are blocked so neither the adapter nor the caller replays credentials.
+- The adapter accepts normalized origin-form requests (rejecting scheme-relative `//` targets,
+  dot-segments, fragments, and ambiguous request framing with JSON 400/413 errors carrying
+  `x-muse-adapter`). It checks consent on Responses, Chat completions, and embeddings POSTs and
+  rejects other POST paths as well as non-POST request bodies. `GET /v1/models` remains available.
+  RFC 9110 `Connection`-nominated hop-by-hop headers are stripped on both hops, upstream cannot
+  spoof `x-muse-adapter`, and upstream redirects are blocked so neither the adapter nor the caller
+  replays credentials.
 - `MUSE_CODE_ADAPTER=off` skips request reshaping and normalization. The proxy still checks
   contributor consent and detects truncated Responses streams, including a premature `[DONE]`.
 - If the adapter cannot bind, the plugin blocks inference.

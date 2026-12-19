@@ -33,6 +33,7 @@ MIN_POLL_INTERVAL_SECS = 1.0
 SLOW_DOWN_INCREMENT_SECS = 5.0
 _AUTH_HEADERS = {
     "Accept": "application/json",
+    "Accept-Encoding": "identity",
     # http.client omits this by default. Meta redirects unidentified clients
     # to a browser support page instead of returning device authorization JSON.
     "User-Agent": "hermes-muse-code",
@@ -151,12 +152,14 @@ def _connection(parts: urllib.parse.SplitResult, budget):
     timeout = max(0.01, budget.remaining())
     proxies = urllib.request.getproxies_environment()
     proxy_url = proxies.get(parts.scheme)
-    if not proxy_url or urllib.request.proxy_bypass(parts.netloc):
+    if not proxy_url or urllib.request.proxy_bypass_environment(parts.netloc, proxies):
         return conn_cls(host, parts.port, timeout=timeout), path, {}
 
     proxy = urllib.parse.urlsplit(proxy_url if "://" in proxy_url else "http://" + proxy_url)
     if proxy.scheme != "http" or not proxy.hostname or proxy.path not in ("", "/") or proxy.query or proxy.fragment:
         raise LoginError("unsupported authentication proxy; use an HTTP proxy with CONNECT for HTTPS")
+    if proxy.port is not None and not 1 <= proxy.port <= 65535:
+        raise ValueError("invalid proxy port")
     proxy_headers = {}
     if proxy.username is not None:
         user = urllib.parse.unquote(proxy.username)
@@ -169,6 +172,25 @@ def _connection(parts: urllib.parse.SplitResult, budget):
         return conn, path, {}
     # HTTP origins are permitted only for local test peers.
     return conn, urllib.parse.urlunsplit(parts._replace(fragment="")), {"Host": parts.netloc, **proxy_headers}
+
+
+def _reject_json_constant(_token):
+    raise ValueError("invalid JSON constant")
+
+
+def _declared_content_length(response, url):
+    raw_values = response.headers.get_all("Content-Length") or []
+    if not raw_values:
+        return None
+    lengths = set()
+    for raw in raw_values:
+        text = raw.strip()
+        if not text.isascii() or not text.isdigit():
+            raise LoginError(f"request to {url} failed: invalid Content-Length")
+        lengths.add(int(text))
+    if len(lengths) != 1:
+        raise LoginError(f"request to {url} failed: ambiguous Content-Length")
+    return next(iter(lengths))
 
 
 def _request(url, data, headers, parent, *, lenient):
@@ -204,8 +226,8 @@ def _request(url, data, headers, parent, *, lenient):
             raise LoginError(f"request to {url} refused a redirect: HTTP {status}")
         if status >= 400 and not lenient:
             raise LoginError(f"request to {url} failed: HTTP {status}")
-        declared = response.getheader("Content-Length")
-        if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        declared = _declared_content_length(response, url)
+        if declared is not None and declared > MAX_BODY_BYTES:
             raise LoginError(f"response from {url} exceeded the size limit")
         chunks, total = [], 0
         while True:
@@ -221,8 +243,12 @@ def _request(url, data, headers, parent, *, lenient):
         if response.length:
             raise LoginError(f"request to {url} failed: incomplete response")
         try:
-            return json.loads(b"".join(chunks).decode("utf-8")), status
-        except ValueError:
+            decoded = json.loads(
+                b"".join(chunks).decode("utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+            return decoded, status
+        except (ValueError, RecursionError):
             if lenient:
                 return None, status
             raise LoginError(f"request to {url} failed: invalid JSON") from None
@@ -285,6 +311,27 @@ def _valid_verification_url(url):
     return parts.scheme == "https" and parts.netloc.lower() in ("auth.meta.com", "auth.meta.com:443")
 
 
+def _valid_action_url(url):
+    if (
+        not isinstance(url, str)
+        or not 1 <= len(url) <= 512
+        or not url.isprintable()
+        or "\\" in url
+        or any(c.isspace() for c in url)
+    ):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+    )
+
+
 def _valid_seconds(value):
     if isinstance(value, bool):
         return False
@@ -321,8 +368,19 @@ def poll_token(device_code, interval_seconds, expires_in_seconds, cancel=None):
     The expiry deadline is monotonic and covers every request (including slow
     bodies) and every wait; ``cancel`` (a threading.Event) interrupts both.
     """
-    interval = max(MIN_POLL_INTERVAL_SECS, float(interval_seconds or 5))
-    overall = _Budget(float(600 if expires_in_seconds is None else expires_in_seconds), cancel)
+    if interval_seconds is None or (not isinstance(interval_seconds, bool) and interval_seconds == 0):
+        interval = max(MIN_POLL_INTERVAL_SECS, 5.0)
+    elif _valid_seconds(interval_seconds):
+        interval = max(MIN_POLL_INTERVAL_SECS, float(interval_seconds))
+    else:
+        raise LoginError("invalid device authorization timing")
+    if expires_in_seconds is None:
+        expires = 600.0
+    elif _valid_seconds(expires_in_seconds):
+        expires = float(expires_in_seconds)
+    else:
+        raise LoginError("invalid device authorization timing")
+    overall = _Budget(expires, cancel)
     slow_downs = 0
     while True:
         try:
@@ -377,10 +435,11 @@ def mint_key(access_token, onboard=True, cancel=None):
     payment_pending = body.get("require_payment") is True
     if payment_pending or not isinstance(api_key, str) or not api_key.strip():
         action = body.get("action_url") or body.get("require_payment_action_url")
-        action = action.strip() if isinstance(action, str) else ""
-        if payment_pending or action:
+        raw_action = action.strip() if isinstance(action, str) else ""
+        safe_action = raw_action if _valid_action_url(raw_action) else ""
+        if payment_pending or raw_action:
             raise LoginError(
-                f"Muse Code subscription is required{': ' + action if action else ''}"
+                f"Muse Code subscription is required{': ' + safe_action if safe_action else ''}"
             )
         raise LoginError("key response is missing api_key")
     if not api_key.isprintable() or not api_key.isascii() or len(api_key.strip().split()) != 1:
@@ -411,8 +470,17 @@ def write_cache(credentials, path, *, confined_home=None):
     so it must never be persisted — sanitize at the sink, whatever the
     caller passes in.
     """
+    raw_key = credentials.get("apiKey") if isinstance(credentials, dict) else None
+    if (
+        not isinstance(raw_key, str)
+        or not raw_key.strip()
+        or not raw_key.isprintable()
+        or not raw_key.isascii()
+        or len(raw_key.strip().split()) != 1
+    ):
+        raise ValueError("credential cache requires a valid apiKey")
     cached = {
-        "apiKey": credentials.get("apiKey"),
+        "apiKey": raw_key.strip(),
         "accountId": credentials.get("accountId"),
     }
     if credentials.get("email"):
@@ -434,16 +502,37 @@ def write_cache(credentials, path, *, confined_home=None):
             raise OSError("cache target is not a regular unlinked file")
 
     check()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     check()
     fd, staging = tempfile.mkstemp(prefix=".muse-code-", dir=target.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
             json.dump(cached, fh, indent=2)
             fh.flush()
             os.fsync(fh.fileno())
+        if not hasattr(os, "fchmod"):
+            try:
+                os.chmod(staging, 0o600)
+            except OSError:
+                pass
         check()
         os.replace(staging, target)
+        if hasattr(os, "O_DIRECTORY"):
+            try:
+                dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
     finally:
         try:
             os.unlink(staging)
@@ -491,7 +580,7 @@ def main(argv=None, *, open_browser=True):
     except LoginError as exc:
         print(f"Login failed: {exc}", file=sys.stderr)
         return 1
-    except OSError:
+    except (OSError, ValueError):
         print("Login failed: secure credential cache update failed.", file=sys.stderr)
         return 1
     print("Signed in. Model access depends on Meta's subscription policy.")
