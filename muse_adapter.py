@@ -337,7 +337,9 @@ class SseRestorer:
 
     def __init__(self, reverse: Mapping[str, str]) -> None:
         self._reverse = dict(reverse)
-        self._arguments: dict[str, str] = {}
+        # Keep fragments until the first snapshot to avoid recopying long
+        # tool arguments for every delta.
+        self._arguments: dict[str, list[str]] = {}
 
     def feed(self, line: str) -> str:
         """Adapt one complete SSE line (without the trailing newline)."""
@@ -370,8 +372,8 @@ class SseRestorer:
         if event_type == "response.function_call_arguments.delta":
             item_id = event.get("item_id")
             delta = event.get("delta")
-            if isinstance(item_id, str) and isinstance(delta, str):
-                self._arguments[item_id] = self._arguments.get(item_id, "") + delta
+            if isinstance(item_id, str) and isinstance(delta, str) and delta:
+                self._arguments.setdefault(item_id, []).append(delta)
         if event_type in ("response.output_item.added", "response.output_item.done"):
             item = event.get("item")
             self._collect_arguments(item)
@@ -401,7 +403,7 @@ class SseRestorer:
         item_id = item.get("id")
         arguments = item.get("arguments")
         if isinstance(item_id, str) and isinstance(arguments, str) and arguments != "":
-            self._arguments[item_id] = arguments
+            self._arguments[item_id] = [arguments]
 
     def _repair_arguments(self, item: object) -> None:
         if not _is_record(item) or item.get("type") != "function_call":
@@ -412,9 +414,10 @@ class SseRestorer:
         arguments = item.get("arguments")
         if arguments is not None and arguments != "":
             return
-        known = self._arguments.get(item_id)
-        if known is not None and known != "":
-            item["arguments"] = known
+        parts = self._arguments.get(item_id)
+        if parts:
+            item["arguments"] = "".join(parts)
+            self._arguments[item_id] = [item["arguments"]]
 
 
 def transform_response_body(body: _JsonRecord, reverse: Mapping[str, str]) -> _JsonRecord:
@@ -463,6 +466,13 @@ _ADAPTER_ERROR = {
 
 class AdapterError(RuntimeError):
     """The adapter could not bind a loopback port."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep authenticated requests on the configured origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 @dataclass(frozen=True)
@@ -561,12 +571,11 @@ def _prepare_normal_request(
     return transform_request_body(body, plan, prompt_cache_retention=prompt_cache_retention)
 
 
-def _responses_terminal_frame(lines: list[str]) -> bool:
-    data = [line[5:].lstrip().rstrip("\r") for line in lines if line.startswith("data:")]
+def _responses_terminal_frame(data: str) -> bool:
     if not data:
         return False
     try:
-        event = json.loads("\n".join(data))
+        event = json.loads(data)
     except ValueError:
         return False
     return isinstance(event, dict) and event.get("type") in (
@@ -678,7 +687,8 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as error:  # noqa: BLE001 - one bad request must not kill the server
             config: _AdapterConfig = self.server.config  # type: ignore[attr-defined]
-            _log_error(config, f"muse-code adapter error: {type(error).__name__}: {error}")
+            # Transport exceptions can contain raw headers or response bytes.
+            _log_error(config, f"muse-code adapter error: {type(error).__name__}")
             if not self._headers_sent:
                 payload = json.dumps(_ADAPTER_ERROR).encode("utf-8")
                 try:
@@ -758,6 +768,9 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
 
     def _relay(self) -> None:
         config: _AdapterConfig = self.server.config  # type: ignore[attr-defined]
+        if not self.path.startswith("/"):
+            self.send_error(400, "Expected an origin-form request target")
+            return
         pathname = urllib.parse.urlsplit(self.path).path or "/"
         method = self.command or "GET"
         raw_body = self._read_request_body() if method == "POST" else b""
@@ -803,6 +816,7 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
             notes.extend(adapted.notes)
 
         target = config.upstream.rstrip("/") + self.path
+        opener = urllib.request.build_opener(_NoRedirect())
 
         def send(payload: bytes) -> Any:
             request = urllib.request.Request(
@@ -812,8 +826,12 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 method=method,
             )
             try:
-                return urllib.request.urlopen(request)
+                return opener.open(request)
             except urllib.error.HTTPError as error:
+                # Do not let the downstream SDK replay the request either.
+                if 300 <= error.code < 400 and error.code != 304:
+                    error.close()
+                    raise
                 # Error bodies are relayed like any other response (the provider
                 # classifies the 403 itself), so keep the HTTPError object.
                 return error
@@ -947,7 +965,13 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write((restorer.feed(line) + "\n").encode("utf-8"))
                     self.wfile.flush()
                 elif not line.rstrip("\r"):
-                    terminal |= _responses_terminal_frame(frame)
+                    data = "\n".join(s[5:].strip() for s in frame if s.startswith("data:"))
+                    # The SDK stops consuming events at [DONE]. An error sent
+                    # after that marker would turn a truncated stream into success.
+                    if not terminal and data.startswith("[DONE]"):
+                        self._send_truncation_error()
+                        return
+                    terminal |= _responses_terminal_frame(data)
                     self.wfile.write(("\n".join((*frame, line)) + "\n").encode("utf-8"))
                     self.wfile.flush()
                     frame.clear()
@@ -961,12 +985,15 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(restorer.feed(buffer).encode("utf-8"))
                 self.wfile.flush()
         elif not terminal:
-            # Never relay an unfinished event ahead of the error: invalid JSON or a
-            # missing blank line could mask the failure in the consumer.
-            payload = {"type": "error", "code": "upstream_stream_truncated",
-                       "message": "Upstream Responses stream ended before a terminal event.", "param": None}
-            self.wfile.write(("event: error\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n").encode("utf-8"))
-            self.wfile.flush()
+            self._send_truncation_error()
+
+    def _send_truncation_error(self):
+        # Never relay an unfinished event ahead of the error: invalid JSON or a
+        # missing blank line could mask the failure in the consumer.
+        payload = {"type": "error", "code": "upstream_stream_truncated",
+                   "message": "Upstream Responses stream ended before a terminal event.", "param": None}
+        self.wfile.write(("event: error\ndata: " + json.dumps(payload, separators=(",", ":")) + "\n\n").encode("utf-8"))
+        self.wfile.flush()
 
     def _relay_payload(
         self,
@@ -1092,8 +1119,8 @@ class RunningAdapter:
         self._thread.join(timeout=10.0)
         state = _adapter_state()
         with state.lock:
-            if state.active.get(self._key[-1]) is self:
-                state.active.pop(self._key[-1])
+            if state.active.get(self.port) is self:
+                state.active.pop(self.port)
 
 
 def _resolve_passthrough(passthrough: bool | None) -> bool:
@@ -1106,6 +1133,7 @@ def start_adapter(
     *,
     upstream: str | None = None,
     ports: Iterable[int] | None = None,
+    required_port: int | None = None,
     log: Callable[[str], None] | None = None,
     error_log: Callable[[str], None] | None = None,
     passthrough: bool | None = None,
@@ -1116,8 +1144,8 @@ def start_adapter(
     The server binds ``127.0.0.1`` only, on the first free port of ``ports``
     (default 43219-43222) and then an ephemeral port. A second call with the same
     options returns the same running adapter, so repeated imports and plugin
-    registrations never start a duplicate server. Different retention policies
-    have separate listeners; they never replace each other.
+    registrations never start a duplicate server. A persisted Hermes endpoint
+    requires an exact port. Never substitute a different listener in that case.
 
     ``log`` receives the per-request diagnostic line; ``error_log`` receives the
     same shape for refused requests and defaults to ``log``. Neither callback is
@@ -1136,14 +1164,20 @@ def start_adapter(
     resolved_ports = tuple(ports) if ports is not None else DEFAULT_PORTS
     resolved_passthrough = _resolve_passthrough(passthrough)
     key = (resolved_upstream, resolved_ports, resolved_passthrough, resolved_retention)
+    if required_port is not None:
+        if ports is not None or type(required_port) is not int or not 1 <= required_port <= 65535:
+            raise ValueError("required_port must be a single fixed TCP port")
+        candidates = (required_port,)
+    else:
+        candidates = (*resolved_ports, 0)
 
     state = _adapter_state()
     with state.lock:
-        active = state.active.get(resolved_retention)
-        if active is not None and not active.closed:
-            if active._key == key:
+        for active in state.active.values():
+            if active.closed or active._key != key:
+                continue
+            if required_port is None or active.port == required_port:
                 return active
-            active.close()
 
         config = _AdapterConfig(
             upstream=resolved_upstream,
@@ -1154,7 +1188,7 @@ def start_adapter(
         )
         server: _AdapterServer | None = None
         last_error: OSError | None = None
-        for candidate in (*resolved_ports, 0):
+        for candidate in candidates:
             try:
                 server = _AdapterServer(("127.0.0.1", candidate), _AdapterHandler, config)
             except OSError as error:
@@ -1182,7 +1216,7 @@ def start_adapter(
             server.server_close()
             raise
         atexit.register(running.close)
-        state.active[resolved_retention] = running
+        state.active[port] = running
         return running
 
 

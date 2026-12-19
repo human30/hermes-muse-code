@@ -18,7 +18,7 @@ Inference goes through a loopback wire adapter (``muse_adapter.py``): Meta
 refuses subscription requests whose flat tool names collide with Muse Code's
 builtin names, so the adapter aliases exactly those names on the wire and
 restores them in the response. If the adapter cannot bind a loopback port,
-the provider keeps the direct endpoint and logs a warning.
+inference is blocked to preserve the model-specific consent policy.
 
 The Hermes imports are guarded: outside the Hermes runtime (pytest
 collection, linters) the module stays importable and registers nothing.
@@ -27,6 +27,7 @@ collection, linters) the module stays importable and registers nothing.
 import json
 import logging
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -164,6 +165,19 @@ def _explicit_env_key() -> str:
     return "" if value.startswith("op://") else value
 
 
+def _saved_adapter_port(model) -> int | None:
+    """Hermes can give a persisted model.base_url priority over runtime_base_url."""
+    if not isinstance(model, dict) or str(model.get("provider") or "").strip().lower() != "muse-code":
+        return None
+    url = str(model.get("base_url") or "").strip()
+    if not url:
+        return None
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1/?", url)
+    if not match or int(match[1]) > 65535:
+        raise RuntimeError("Invalid Muse Code adapter address. Clear model.base_url and restart Hermes.")
+    return int(match[1])
+
+
 def _adapter_base_url() -> str:
     """Start the loopback wire adapter once and return the provider base URL.
 
@@ -181,22 +195,30 @@ def _adapter_base_url() -> str:
     if _start_adapter is None:
         raise RuntimeError("Muse Code consent adapter unavailable; inference blocked")
     retention = None
+    saved_port = None
     try:
         from hermes_cli.config import load_config
-
-        settings = (load_config().get("providers") or {}).get("muse-code") or {}
+    except ImportError:
+        pass
+    else:
+        config = load_config()
+        saved_port = _saved_adapter_port(config.get("model"))
+        settings = (config.get("providers") or {}).get("muse-code") or {}
         value = settings.get("prompt_cache_retention")
         if value in ("in_memory", "24h"):
             retention = value
         elif value is not None:
             logger.warning("Ignoring unsupported Muse Code prompt_cache_retention")
-    except ImportError:
-        pass
     try:
         adapter = _start_adapter(
-            log=logger.debug, error_log=logger.warning, prompt_cache_retention=retention
+            log=logger.debug, error_log=logger.warning, prompt_cache_retention=retention,
+            required_port=saved_port,
         )
     except Exception:
+        if saved_port is not None:
+            raise RuntimeError(
+                "Cannot bind the saved Muse Code adapter port. Clear model.base_url and restart Hermes."
+            ) from None
         raise RuntimeError("Muse Code consent adapter unavailable; inference blocked") from None
     return adapter.base_url
 
@@ -302,19 +324,16 @@ if _HERMES_AVAILABLE:
     class MuseCodeSubscriptionProfile(ProviderProfile):
         """Meta Model API via the Muse Code subscription."""
 
-        # Dynamic discovery: admit every model id the live account catalog
-        # returns, except the endpoint families verified as non-chat
-        # (segmentation, image, voice). New chat models appear without a
-        # plugin update; only a brand-new non-chat family needs an entry here.
+        # Filter non-chat families and older versions unavailable to Muse Code.
+        # Compare Spark versions exactly so 1.1 cannot hide a future 1.10.
         _NON_CHAT_PREFIXES = (
             "sam-",
             "muse-image-",
             "muse-voice-",
+            "muse-realtime-voice-",
             "assetgen-",
-            "muse-spark-1.0",
-            "muse-spark-1.1",
-            "muse-spark-1.2",
         )
+        _UNAVAILABLE_SPARK = frozenset({"muse-spark-1.0", "muse-spark-1.1"})
 
         def runtime_base_url(
             self, *, api_key: str, default: str, env_url: str
@@ -366,7 +385,8 @@ if _HERMES_AVAILABLE:
             return [
                 m
                 for m in live
-                if not any(m.startswith(p) for p in self._NON_CHAT_PREFIXES)
+                if not m.startswith(self._NON_CHAT_PREFIXES)
+                and m.removesuffix("-contributor") not in self._UNAVAILABLE_SPARK
             ]
 
         def supported_reasoning_efforts(self, model):

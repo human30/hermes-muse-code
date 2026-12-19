@@ -11,6 +11,7 @@ import argparse
 import base64
 import http.client
 import json
+import math
 import os
 import socket
 import sys
@@ -30,11 +31,14 @@ REQUEST_TIMEOUT_SECS = 25
 MAX_BODY_BYTES = 64 * 1024
 MIN_POLL_INTERVAL_SECS = 1.0
 SLOW_DOWN_INCREMENT_SECS = 5.0
-_FORM_HEADERS = {
+_AUTH_HEADERS = {
     "Accept": "application/json",
-    "Content-Type": "application/x-www-form-urlencoded",
+    # http.client omits this by default. Meta redirects unidentified clients
+    # to a browser support page instead of returning device authorization JSON.
+    "User-Agent": "hermes-muse-code",
     "x-api-version": API_VERSION,
 }
+_FORM_HEADERS = {**_AUTH_HEADERS, "Content-Type": "application/x-www-form-urlencoded"}
 TOKEN_ERRORS = frozenset({
     "access_denied", "expired_token", "invalid_grant", "invalid_client",
     "unauthorized_client", "unsupported_grant_type", "invalid_request",
@@ -214,6 +218,8 @@ def _request(url, data, headers, parent, *, lenient):
                 raise LoginError(f"response from {url} exceeded the size limit")
             chunks.append(chunk)
         budget.check()
+        if response.length:
+            raise LoginError(f"request to {url} failed: incomplete response")
         try:
             return json.loads(b"".join(chunks).decode("utf-8")), status
         except ValueError:
@@ -261,23 +267,51 @@ def _post_form_lenient(url, params, budget=None):
 def _post_json(url, payload, bearer, cancel=None):
     """POST a JSON payload with bearer auth; return the decoded body."""
     headers = {
-        "Accept": "application/json",
+        **_AUTH_HEADERS,
         "Content-Type": "application/json",
         "Authorization": f"Bearer {bearer}",
-        "x-api-version": API_VERSION,
     }
     return _request(url, json.dumps(payload).encode(), headers,
                     _Budget(REQUEST_TIMEOUT_SECS, cancel), lenient=False)
 
 
+def _valid_verification_url(url):
+    if not isinstance(url, str) or not url.isprintable() or "\\" in url or any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme == "https" and parts.netloc.lower() in ("auth.meta.com", "auth.meta.com:443")
+
+
+def _valid_seconds(value):
+    if isinstance(value, bool):
+        return False
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(seconds) and 0 < seconds <= threading.TIMEOUT_MAX
+
+
 def device_authorize(cancel=None):
     """Start the device flow; return device_code, user_code, urls, timing."""
     body, _ = _post_form(DEVICE_URL, {"client_id": CLIENT_ID}, cancel)
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) or body.get("error"):
         raise LoginError("device authorization returned an unexpected response")
     required = ("device_code", "user_code", "verification_uri", "interval", "expires_in")
     if any(not body.get(field) for field in required):
         raise LoginError("device authorization response is missing fields")
+    for field in ("device_code", "user_code"):
+        code = body[field]
+        if not isinstance(code, str) or not code.strip() or not code.isprintable():
+            raise LoginError("invalid device authorization code")
+    for field in ("verification_uri", "verification_uri_complete"):
+        if body.get(field) and not _valid_verification_url(body[field]):
+            raise LoginError("invalid Meta verification URL")
+    if not all(_valid_seconds(body[k]) for k in ("interval", "expires_in")):
+        raise LoginError("invalid device authorization timing")
     return body
 
 
@@ -293,7 +327,7 @@ def poll_token(device_code, interval_seconds, expires_in_seconds, cancel=None):
     while True:
         try:
             overall.check()
-            body, _ = _post_form_lenient(
+            body, status = _post_form_lenient(
                 TOKEN_URL,
                 {
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
@@ -310,8 +344,10 @@ def poll_token(device_code, interval_seconds, expires_in_seconds, cancel=None):
             body = {"error": "unreadable token response"}
         error = body.get("error")
         if not error:
+            if not 200 <= status < 300:
+                raise LoginError(f"token request failed: HTTP {status}")
             access = body.get("access_token")
-            if not access or not isinstance(access, str):
+            if not isinstance(access, str) or not access.strip():
                 raise LoginError("token response has no access_token")
             return access
         if error == "slow_down":
@@ -333,20 +369,30 @@ def poll_token(device_code, interval_seconds, expires_in_seconds, cancel=None):
 def mint_key(access_token, onboard=True, cancel=None):
     """Exchange the account token for the stable subscription key."""
     body, _ = _post_json(KEY_URL, {"onboard": bool(onboard)}, access_token, cancel)
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) or body.get("error"):
         raise LoginError("key endpoint returned an unexpected response")
     if body.get("is_subs_active") is False:
         raise LoginError("Muse Code subscription is inactive for this account")
     api_key = body.get("api_key", "")
-    if not isinstance(api_key, str) or not api_key.strip():
-        action = (body.get("action_url") or body.get("require_payment_action_url") or "").strip()
-        if body.get("require_payment") is True or action:
+    payment_pending = body.get("require_payment") is True
+    if payment_pending or not isinstance(api_key, str) or not api_key.strip():
+        action = body.get("action_url") or body.get("require_payment_action_url")
+        action = action.strip() if isinstance(action, str) else ""
+        if payment_pending or action:
             raise LoginError(
                 f"Muse Code subscription is required{': ' + action if action else ''}"
             )
         raise LoginError("key response is missing api_key")
-    email = (body.get("user_email") or "").strip().lower() or None
-    account = (body.get("user_id") or "").strip() or email
+    if not api_key.isprintable() or not api_key.isascii() or len(api_key.strip().split()) != 1:
+        raise LoginError("key endpoint returned an invalid api_key")
+    email, account = body.get("user_email"), body.get("user_id")
+    if type(account) is int and account > 0:
+        account = str(account)
+    for value in (email, account):
+        if value is not None and (not isinstance(value, str) or not value.isprintable()):
+            raise LoginError("key response has an invalid account identity")
+    email = (email or "").strip().lower() or None
+    account = (account or "").strip() or email
     if not account:
         raise LoginError("key response is missing account identity")
     return {

@@ -4,6 +4,7 @@ No network: the proxy tests point the adapter at a local ``http.server`` fake
 upstream, and the unit tests never touch a socket.
 """
 
+import http.client
 import http.server
 import importlib.util
 import json
@@ -243,6 +244,20 @@ def test_sse_restores_names_everywhere_and_repairs_empty_arguments():
     assert '"arguments":"{\\"command\\":\\"ls\\"}"' in output
 
 
+def test_streamed_arguments_keep_parallel_calls_separate_across_snapshots():
+    restorer = adapter.SseRestorer({})
+    for _ in range(2048):
+        for item_id, piece in (("a", "가"), ("b", "b")):
+            restorer.feed(_sse_line({"type": "response.function_call_arguments.delta",
+                                     "item_id": item_id, "delta": piece}))
+    first = {"type": "function_call", "id": "a", "arguments": ""}
+    second = {"type": "function_call", "id": "b", "arguments": ""}
+    done = restorer.feed(_sse_line({"type": "response.output_item.done", "item": first}))
+    assert json.loads(done[5:])["item"]["arguments"] == "가" * 2048
+    final = restorer.feed(_sse_line({"type": "response.completed", "response": {"output": [second, first]}}))
+    assert [i["arguments"] for i in json.loads(final[5:])["response"]["output"]] == ["b" * 2048, "가" * 2048]
+
+
 def test_sse_leaves_other_lines_and_crlf_untouched():
     restorer = adapter.SseRestorer({})
     assert restorer.feed("event: response.created") == "event: response.created"
@@ -349,6 +364,9 @@ def test_consent_is_request_local_and_fail_closed(passthrough):
         for path in ("/responses", "/chat/completions", "/embeddings"):
             for model, stale, expected in (("muse-ember-1.1", "1", "0"),
                                             ("muse-spark-1.3-contributor", "0", "1"),
+                                            ("muse-spark-1.3", "1", "0"),
+                                            ("muse-spark-1.2-contributor", "0", "1"),
+                                            ("muse-spark-1.2", "1", "0"),
                                             ("muse-wonder-1.0", "1", "0")):
                 with _post(relay.base_url + path, {"model": model}, {header: stale}) as response:
                     assert response.status == 200
@@ -604,6 +622,63 @@ def test_proxy_restores_json_answers_and_relays_other_paths():
     assert upstream.requests[1]["headers"]["authorization"] == "Bearer LLM|sentinel"
 
 
+def test_proxy_only_accepts_origin_form_requests():
+    upstream = _FakeUpstream(lambda _record, handler: _send_json(handler, {}))
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    client = http.client.HTTPConnection("127.0.0.1", running.port, timeout=3)
+    try:
+        client.request("GET", running.base_url + "/models")
+        with client.getresponse() as response:
+            assert response.status == 400
+        assert upstream.requests == []
+    finally:
+        client.close()
+        running.close()
+        upstream.close()
+
+
+def test_proxy_does_not_follow_or_forward_an_upstream_redirect():
+    def redirect(record, handler):
+        if record["path"] == "/other":
+            _send_json(handler, {})
+            return
+        handler.send_response(302)
+        handler.send_header("Location", "/other")
+        handler.end_headers()
+
+    upstream = _FakeUpstream(redirect)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,))
+    try:
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _post(running.base_url + "/responses", {})
+        with caught.value as response:
+            assert response.code == 502
+            assert "Location" not in response.headers
+        assert [r["path"] for r in upstream.requests] == ["/v1/responses"]
+    finally:
+        running.close()
+        upstream.close()
+
+
+def test_transport_errors_do_not_log_upstream_bytes():
+    def invalid_reply(_record, handler):
+        handler.wfile.write(b"private-response-marker\r\n")
+
+    lines = []
+    upstream = _FakeUpstream(invalid_reply)
+    running = adapter.start_adapter(upstream=upstream.origin, ports=(0,), error_log=lines.append)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            _post(running.base_url + "/responses", {})
+        caught.value.close()
+        assert caught.value.code == 502
+        assert len(lines) == 1 and "BadStatusLine" in lines[0]
+        assert "private-response-marker" not in lines[0]
+    finally:
+        running.close()
+        upstream.close()
+
+
 def test_proxy_relays_error_status_and_body_for_the_provider_classifier():
     refusal = {
         "error": {
@@ -769,6 +844,25 @@ def test_a_busy_candidate_port_falls_through_to_the_next_one():
             running.close()
     finally:
         blocker.close()
+
+
+def test_saved_port_reuses_own_listener_and_never_falls_back():
+    first = adapter.start_adapter()
+    assert adapter.start_adapter(required_port=first.port) is first
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        saved = busy.getsockname()[1]
+        with pytest.raises(adapter.AdapterError):
+            adapter.start_adapter(required_port=saved)
+        assert not first.closed
+    restarted = adapter.start_adapter(required_port=saved)
+    assert restarted.port == saved
+    assert adapter.start_adapter(required_port=saved) is restarted
+    assert not first.closed
+    with pytest.raises(adapter.AdapterError):
+        adapter.start_adapter(required_port=saved, prompt_cache_retention="24h")
+    assert not restarted.closed
 
 
 # -- prompt_cache_retention profile fallback --------------------------------
@@ -984,6 +1078,17 @@ def test_eof_mid_text_emits_error_without_a_synthetic_completion():
     text = raw.decode()
     assert "response.completed" not in text and "response.incomplete" not in text
     assert "response.failed" not in text and "[DONE]" not in text
+
+
+def test_done_does_not_hide_a_missing_responses_terminal_event():
+    done = b"data: [DONE]\r\n\r\n"
+    delta = _event_bytes({"type": "response.output_text.delta", "delta": "partial"})
+    _, raw = _stream_through_proxy([delta, done])
+    assert b"[DONE]" not in raw
+    assert _events_of(raw)[-1]["code"] == "upstream_stream_truncated"
+    completed = _event_bytes({"type": "response.completed", "response": {"output": []}})
+    _, raw = _stream_through_proxy([completed, done])
+    assert raw == completed + done
 
 
 def test_eof_mid_tool_arguments_keeps_the_restored_name_and_never_completes_the_call():

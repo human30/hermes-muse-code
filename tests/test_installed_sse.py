@@ -52,6 +52,8 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         self.wfile.write(frame(delta()))
+        if mode == "early DONE":
+            self.wfile.write(b"data: [DONE]\n\n")
         if mode == "tool EOF":
             self.wfile.write(frame({"type": "response.output_item.added", "output_index": 1, "sequence_number": 2,
                 "item": {"type": "function_call", "name": "synthetic_function", "id": "fc_one", "call_id": "call_one", "arguments": ""}}))
@@ -69,7 +71,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
     adapter = muse_adapter.start_adapter(upstream=f"http://127.0.0.1:{upstream.server_port}", ports=(0,))
     try:
         with OpenAI(base_url=adapter.base_url, api_key="synthetic", max_retries=0, timeout=3) as client:
-            for mode in ("text EOF", "tool EOF", "incomplete"):
+            for mode in ("text EOF", "tool EOF", "early DONE", "incomplete"):
                 try:
                     with client.responses.create(model="muse-ember-1.1", input=mode, stream=True) as events:
                         result = _consume_codex_event_stream(events, model="synthetic")

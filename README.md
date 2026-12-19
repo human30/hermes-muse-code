@@ -119,11 +119,14 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting,
 
 ### Contributor-tier models
 
-The catalog also lists `*-contributor` variants. Meta offers them at a lower quota in exchange for
-using that traffic as training data; they are not a free upgrade of the standard model, and the
-choice is the account holder's. The plugin never selects one on its own: background work (title
-generation, compression) runs on whatever model you picked, so picking a contributor model
-extends that consent to those calls too. For ordinary model IDs (including Ember) this plugin
+The live catalog can include Spark 1.2 and 1.3 in both Standard and Contributor modes.
+With a manually configured picker, list each desired model ID separately. Adding an ID
+to the list leaves the active model unchanged. Meta distinguishes
+[Muse Code subscription mode from pay-as-you-go availability](https://dev.meta.ai/help/policies-and-privacy/contributor-tier).
+
+Contributor mode gives subscribers more usage and allows Meta to use their content for training.
+The plugin never selects a Contributor model on its own. Background work such as title generation
+and compression can also use the selected model. For ordinary model IDs (including Ember) this plugin
 sends `X-Tbh-Contributor-Mode: 0`; only an explicit `*-contributor` ID sends `1`.
 It replaces conflicting caller headers, including in passthrough mode. An ambiguous request
 or unavailable consent adapter blocks inference rather than falling back to a direct send.
@@ -131,6 +134,22 @@ This expresses the caller's choice; Meta does not document this as a Standard-se
 no-training guarantee for a third-party subscription client.
 
 ## Troubleshooting
+
+### Saved Muse Code adapter port is unavailable
+
+Hermes can save a local adapter address with the selected model. On restart the plugin
+tries to bind that same port. If another process owns it, the plugin stops before sending
+a request. To restore automatic port selection, clear only `model.base_url` for the
+`muse-code` model in the active profile and restart Hermes. Leave other providers' URLs
+and the device cache in place.
+
+### Device authorization returns HTTP 302
+
+Meta can redirect requests with no `User-Agent` to a browser support page. The plugin
+identifies itself as `hermes-muse-code` on each login request. All login redirects remain
+blocked. After updating the installed plugin, run `hermes auth add muse-code` again.
+If the error persists, check whether a proxy is stripping the header or redirecting requests.
+Keep device codes, redirect URLs, headers and response bodies private.
 
 ### The provider shows as unconfigured
 

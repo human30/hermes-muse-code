@@ -296,6 +296,25 @@ def test_adapter_failure_never_falls_back_to_direct(tmp_path, monkeypatch):
             profiles["muse-code"].runtime_base_url(api_key="synthetic-runtime-key", default="", env_url="")
 
 
+@pytest.mark.parametrize("url", [
+    "https://api.meta.ai/v1", "http://127.0.0.1:0/v1", "http://127.0.0.1:65536/v1",
+    "http://127.0.0.1:43219/v1?private-marker",
+])
+def test_muse_model_override_must_be_an_adapter_url(url):
+    module, _ = _load_plugin()
+    config = types.ModuleType("hermes_cli.config")
+    model = {"provider": "muse-code", "base_url": url}
+    config.load_config = lambda: {"model": model}
+    with patch.dict(sys.modules, {"hermes_cli.config": config}), patch.object(module, "_start_adapter") as start:
+        with pytest.raises(RuntimeError, match="model.base_url") as caught:
+            module._adapter_base_url()
+        assert "private-marker" not in str(caught.value)
+        start.assert_not_called()
+        model["provider"] = "unrelated"
+        module._adapter_base_url()
+        assert start.call_args.kwargs.get("required_port") is None
+
+
 def test_routed_profiles_never_read_launch_credentials(tmp_path, monkeypatch):
     root, secondary = tmp_path / "launch", tmp_path / "secondary"
     root.mkdir()
@@ -547,19 +566,30 @@ def test_fetch_models_admits_live_catalog_dynamically(tmp_path, monkeypatch):
     profile = registered["muse-code"]
     live = [
         "muse-spark-1.3",
+        "muse-spark-1.3-contributor",
+        "muse-spark-1.2",
         "muse-spark-1.2-contributor",
+        "muse-spark-1.1",
+        "muse-spark-1.1-contributor",
+        "muse-spark-1.0",
+        "muse-spark-1.10",
         "muse-wonder-1.0",
         "muse-wonder-full-1.0",
         "muse-nova-9.9",
         "sam-3.1",
         "muse-image-1.0",
         "muse-voice-transcribe-1.0",
+        "muse-realtime-voice-1.0",
     ]
     with patch.object(
         type(profile).__mro__[1], "fetch_models", return_value=live
     ):
         assert profile.fetch_models(api_key="k") == [
             "muse-spark-1.3",
+            "muse-spark-1.3-contributor",
+            "muse-spark-1.2",
+            "muse-spark-1.2-contributor",
+            "muse-spark-1.10",
             "muse-wonder-1.0",
             "muse-wonder-full-1.0",
             "muse-nova-9.9",
@@ -670,6 +700,57 @@ def test_login_without_complete_uri_or_browser_opener(tmp_path, monkeypatch, cap
     assert device["verification_uri"] in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("fields", [
+    {"verification_uri_complete": "http://auth.meta.com/device"},
+    {"verification_uri":"https://example.invalid/device"},
+    {"verification_uri_complete": "https://auth.meta.com@example.invalid/device?private-marker"},
+    {"verification_uri_complete": "https://[invalid"},
+    {"user_code": "code\nprivate-marker"},
+    {"device_code": ["private-marker"]},
+    {"expires_in": "NaN"},
+    {"interval": []},
+    {"interval": -1},
+])
+def test_invalid_device_reply_stops_before_opening_browser(fields, tmp_path, monkeypatch, capsys):
+    login = _load_login()
+    cache = tmp_path / "cache.json"
+    login.write_cache({"apiKey": "synthetic-old"}, cache)
+    previous = cache.read_bytes()
+    monkeypatch.setattr(login, "_request", _request_script(dict(DEVICE_OK, **fields)))
+    browser = Mock()
+    monkeypatch.setattr(login.webbrowser, "open", browser)
+    assert login.main(["--cache", str(cache)]) == 1
+    browser.assert_not_called()
+    out = capsys.readouterr()
+    assert not out.out and "private-marker" not in out.err
+    assert cache.read_bytes() == previous
+
+
+@pytest.mark.parametrize("fields", [
+    {"user_id": {"id": "private-marker"}},
+    {"user_email": ["private-marker"]},
+    {"api_key": "synthetic\nprivate-marker"},
+    {"error": "private-marker"},
+])
+def test_malformed_key_reply_preserves_previous_login(fields, tmp_path, monkeypatch, capsys):
+    login = _load_login()
+    cache = tmp_path / "cache.json"
+    login.write_cache({"apiKey": "synthetic-old"}, cache)
+    previous = cache.read_bytes()
+    monkeypatch.setattr(login, "_request", _request_script(
+        DEVICE_OK, {"access_token": "synthetic"}, dict(KEY_OK, **fields),
+    ))
+    assert login.main(["--cache", str(cache)], open_browser=False) == 1
+    assert "private-marker" not in capsys.readouterr().err
+    assert cache.read_bytes() == previous
+
+
+def test_numeric_account_id_is_normalized():
+    login = _load_login()
+    with patch.object(login, "_request", _request_script(dict(KEY_OK, user_id=12345))):
+        assert login.mint_key("synthetic")["accountId"] == "12345"
+
+
 def test_login_rejects_inactive_subscription():
     login = _load_login()
     bad = dict(KEY_OK, is_subs_active=False)
@@ -682,6 +763,18 @@ def test_login_rejects_inactive_subscription():
                 assert "inactive" in str(exc)
             else:
                 raise AssertionError("expected LoginError")
+
+
+def test_pending_payment_does_not_replace_a_working_cache(tmp_path, monkeypatch):
+    login = _load_login()
+    cache = tmp_path / "cache.json"
+    login.write_cache({"apiKey": "synthetic-old"}, cache)
+    previous = cache.read_bytes()
+    monkeypatch.setattr(login, "_request", _request_script(
+        DEVICE_OK, {"access_token": "synthetic"}, dict(KEY_OK, require_payment=True),
+    ))
+    assert login.main(["--cache", str(cache)], open_browser=False) == 1
+    assert cache.read_bytes() == previous
 
 
 def test_login_does_not_echo_error_response_bodies(tmp_path, monkeypatch, capsys):

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restarts reclaim the saved Muse Code adapter port or stop if another listener owns it.
+- Login validates verification URLs, device timing and account fields before opening the
+  browser or saving credentials. Numeric account IDs are accepted.
+- Streaming tool arguments accumulate in fragments to avoid repeated copies of long inputs.
+- Login requests identify the plugin to prevent a browser support redirect from Meta.
+- Model discovery excludes the Realtime Voice WebSocket family from the text chat picker.
+- Discovery preserves Spark 1.2 and its Contributor variant when the account catalog lists them.
+- Failed token responses, truncated login replies and pending payments no longer count as
+  successful authentication.
+- The adapter rejects upstream redirects and omits raw transport exceptions from diagnostics.
+  An early `[DONE]` marker now reports a truncated Responses stream to Hermes.
 - The loopback wire adapter starts on first use instead of at import. Loading the plugin without
   running inference (the admission probe, `hermes plugins validate`, a linter) no longer binds a
   port, and `register()` no longer starts one either. Those probes exit immediately and used to

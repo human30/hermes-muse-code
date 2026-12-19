@@ -76,6 +76,34 @@ def test_success_roundtrip(login, server):
     assert (body, status) == ({"ok": 1}, 200)
 
 
+def test_login_identifies_plugin_on_every_post(login, server, monkeypatch):
+    seen = []
+
+    def reply(handler):
+        agent = handler.headers.get("User-Agent")
+        seen.append((handler.path, agent))
+        if not agent:
+            handler.send_response(302)
+            handler.send_header("Location", "/unsupportedbrowser")
+            handler.end_headers()
+            return
+        _json_reply(handler, {
+            "/device": {"device_code": "dev", "user_code": "code",
+                        "verification_uri": "https://auth.meta.com/device", "interval": 5, "expires_in": 60},
+            "/token": {"access_token": "synthetic-token"},
+            "/key": {"api_key": "synthetic-key", "user_id": "synthetic"},
+        }[handler.path])
+
+    httpd = server(reply)
+    monkeypatch.setattr(login, "DEVICE_URL", _url(httpd, "/device"))
+    monkeypatch.setattr(login, "TOKEN_URL", _url(httpd, "/token"))
+    monkeypatch.setattr(login, "KEY_URL", _url(httpd, "/key"))
+    device = login.device_authorize()
+    token = login.poll_token(device["device_code"], device["interval"], device["expires_in"])
+    assert login.mint_key(token)["apiKey"] == "synthetic-key"
+    assert seen == [(path, "hermes-muse-code") for path in ("/device", "/token", "/key")]
+
+
 def test_http_proxy_and_no_proxy_bypass(login, server, monkeypatch):
     origin = server(lambda h: _json_reply(h, {"path": "direct"}))
     proxy = server(lambda h: _json_reply(h, {"path": "proxy"}))
@@ -274,6 +302,24 @@ def test_poll_succeeds_after_pending_http_400(login, server, monkeypatch):
     monkeypatch.setattr(login, "TOKEN_URL", _url(httpd))
     monkeypatch.setattr(login, "MIN_POLL_INTERVAL_SECS", 0.05)
     assert login.poll_token("dev", 0.05, 10) == "synthetic-token"
+
+
+def test_poll_rejects_a_success_payload_on_http_error(login, server, monkeypatch):
+    httpd = server(lambda h: _json_reply(h, {"access_token": "synthetic"}, 500))
+    monkeypatch.setattr(login, "TOKEN_URL", _url(httpd))
+    with pytest.raises(login.LoginError, match="HTTP 500"):
+        login.poll_token("dev", 1, 10)
+
+
+def test_short_response_is_rejected_even_if_json_is_complete(login, server):
+    def short_reply(handler):
+        handler.send_response(200)
+        handler.send_header("Content-Length", "10")
+        handler.end_headers()
+        handler.wfile.write(b"{}")
+
+    with pytest.raises(login.LoginError, match="incomplete"):
+        login._post_form(_url(server(short_reply)), {})
 
 
 def test_cancel_interrupts_polling_wait(login, server, monkeypatch):

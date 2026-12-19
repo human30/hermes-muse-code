@@ -126,13 +126,12 @@ retry is logged as `gate refused; retried with all N tools aliased`.
 - The provider base URL becomes `http://127.0.0.1:<port>/v1`.
 - `Authorization` is forwarded unchanged; the adapter never reads, stores or logs credentials,
   request bodies or response bodies.
-- Every path other than the Responses and Chat completion paths is relayed untouched, so
-  `GET /v1/models` discovery keeps working through the same base URL.
-- `MUSE_CODE_ADAPTER=off` turns the wire rules off while keeping the proxy in place, so a
-  persisted base URL stays valid. Diagnostic logging is one line per adapted request, through the
-  host's debug logger.
-- If the adapter cannot bind, the plugin logs the failure and leaves the provider on the direct
-  endpoint, which is the pre-0.6 behavior.
+- The adapter accepts origin-form requests. It checks consent on Responses, Chat completions,
+  and embeddings POSTs and rejects other POST paths. `GET /v1/models` remains available.
+  Upstream redirects are blocked so neither the adapter nor the caller replays credentials.
+- `MUSE_CODE_ADAPTER=off` skips request reshaping and normalization. The proxy still checks
+  contributor consent and detects truncated Responses streams, including a premature `[DONE]`.
+- If the adapter cannot bind, the plugin blocks inference.
 
 ## Failure modes
 
@@ -158,7 +157,7 @@ went through an adapter at all and, when it did, whether that adapter is the one
 started: a port can be held by an adapter from an older plugin, by another process, or by
 something unrelated.
 
-These additions do not change any rule above, so `ADAPTER_VERSION` stays at 3. A refused request
+The diagnostics report the running adapter's `ADAPTER_VERSION`. A refused request
 (HTTP 400 or above) also logs one line at the host's warning level with the method, path, status,
 adapter version, port, pid and the rules that fired. Neither the log line nor the health answer
 carries a request body, a response body, or a credential.
