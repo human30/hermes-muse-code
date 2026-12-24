@@ -52,7 +52,7 @@ else:
 
 _POLL_INTERVAL_SECS = 3.0
 _TERMINAL_3D = frozenset({"completed", "succeeded", "failed", "error", "cancelled", "canceled"})
-_WS_GUID = "258EAFA5-E914-47DA-95C6-5AB0DC85B11"
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WS_FRAME_BYTES = 64 * 1024
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ALLOWED_3D_FORMATS = frozenset({"glb", "fbx", "usdz"})

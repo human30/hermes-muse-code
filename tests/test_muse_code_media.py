@@ -18,7 +18,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 MEDIA_DIR = REPO / "muse-code-media"
-_WS_GUID = "258EAFA5-E914-47DA-95C6-5AB0DC85B11"
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def _load_media_pkg(monkeypatch, pkg_name="_hermes_test_muse_code_media"):
@@ -411,6 +411,11 @@ def test_sam_segment_success_and_subscription_unsupported(tmp_path, monkeypatch)
 def test_realtime_voice_probe_rfc6455_handshake_and_rejection(tmp_path, monkeypatch):
     _write_cache(tmp_path)
     _, _, _, tools = _load_media_pkg(monkeypatch, "_test_media_ws")
+    # RFC 6455 Section 1.3 canonical test vector
+    expected_vec = base64.b64encode(
+        hashlib.sha1(("dGhlIHNhbXBsZSBub25jZQ==" + tools._WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    assert expected_vec == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     mode = {"reject": False}
 
     srv = socket.socket()
