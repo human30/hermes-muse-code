@@ -1,0 +1,12 @@
+name: muse-code-media
+version: 0.1.0
+description: "Muse Code subscription media and perception backends for Hermes Agent (Muse Image 2.0/1.0, Muse Video 2.0, Muse Voice Transcribe, Muse Realtime Voice, AssetGen 3D, and SAM 3.1)."
+author: human30
+license: MIT
+homepage: https://github.com/human30/hermes-muse-code
+tags: [meta, muse-code, image-gen, video-gen, stt, 3d, sam, voice]
+requires_hermes: ">=0.23.6"
+provides_tools:
+  - muse_assetgen_3d
+  - muse_sam_segment
+  - muse_realtime_voice_probe

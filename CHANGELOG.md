@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Companion stdlib-only sub-plugin `muse-code-media/` (installable via `#muse-code-media`) sharing
+  `$HERMES_HOME/muse-code-sub.json`: registers `muse-code` backends for `image_gen`
+  (`muse-image-2.0` / `1.0`, generation + multi-ref editing), `video_gen` (`muse-video-2.0`), and
+  `stt` (`muse-voice-transcribe-1.0`), plus tools `muse_assetgen_3d` (`assetgen-nano-1.0`),
+  `muse_sam_segment` (`sam-3.1`, returning `subscription_unsupported` on subscription-only keys),
+  and `muse_realtime_voice_probe` (RFC 6455 handshake check for voice and ASR WebSockets).
 - `GET /__muse_adapter/health` reports `adapter_version`, `pid`, `port`, `passthrough` and
   `upstream`, and `python muse_adapter.py --health <url>` queries it. An adapter that cannot answer
   belongs to another process or to a plugin older than this release, which is what makes a stale

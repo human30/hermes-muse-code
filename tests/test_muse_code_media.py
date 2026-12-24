@@ -1,0 +1,514 @@
+"""Offline unit tests for the companion muse-code-media sub-plugin."""
+
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import socket
+import sys
+import threading
+import types
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+MEDIA_DIR = REPO / "muse-code-media"
+_WS_GUID = "258EAFA5-E914-47DA-95C6-5AB0DC85B11"
+
+
+def _load_media_pkg(monkeypatch, pkg_name="_hermes_test_muse_code_media"):
+    for name in list(sys.modules):
+        if name == pkg_name or name.startswith(pkg_name + "."):
+            sys.modules.pop(name, None)
+    spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        MEDIA_DIR / "__init__.py",
+        submodule_search_locations=[str(MEDIA_DIR)],
+    )
+    pkg = importlib.util.module_from_spec(spec)
+    pkg.__path__ = [str(MEDIA_DIR)]
+    sys.modules[pkg_name] = pkg
+    spec.loader.exec_module(pkg)
+    auth = sys.modules[f"{pkg_name}.auth_cache"]
+    providers = sys.modules[f"{pkg_name}.media_providers"]
+    tools = sys.modules[f"{pkg_name}.media_tools"]
+    return pkg, auth, providers, tools
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("MUSE_CODE_SUB_TOKEN", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("MUSE_CODE_SUB_CREDENTIALS", str(tmp_path / "muse-code-sub.json"))
+
+
+def _write_cache(tmp_path: Path, key: str = "synthetic-media-key"):
+    cache = tmp_path / "muse-code-sub.json"
+    cache.write_text(json.dumps({"apiKey": key}))
+    cache.chmod(0o600)
+    return cache
+
+
+def _tiny_png_file(path: Path) -> Path:
+    # Minimal valid 1x1 PNG header + data
+    data = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    path.write_bytes(data)
+    return path
+
+
+def _tiny_wav_file(path: Path) -> Path:
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 320)
+    return path
+
+
+class _FakeMetaServer:
+    def __init__(self, handler_fn):
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _dispatch(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                record = {
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                }
+                outer.requests.append(record)
+                handler_fn(record, self)
+
+            do_GET = _dispatch
+            do_POST = _dispatch
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.base_url = f"http://127.0.0.1:{self.httpd.server_port}/v1"
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+def _send_json(handler, payload, status=200):
+    raw = json.dumps(payload).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
+def _send_bytes(handler, raw: bytes, content_type="application/octet-stream", status=200):
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
+def test_auth_cache_resolution_isolation_and_windows_home(tmp_path, monkeypatch):
+    _, auth, _, _ = _load_media_pkg(monkeypatch, "_test_media_auth")
+    assert auth.resolve_api_key() == ("", "muse-code-sub")
+
+    _write_cache(tmp_path, "synthetic-cached")
+    assert auth.resolve_api_key() == ("synthetic-cached", "muse-code-sub")
+
+    monkeypatch.setenv("MUSE_CODE_SUB_TOKEN", "synthetic-explicit")
+    assert auth.resolve_api_key() == ("synthetic-explicit", "MUSE_CODE_SUB_TOKEN")
+
+    home = tmp_path / "u"
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert auth.default_hermes_home({}, platform="win32", user_home=home) == (
+        home / "AppData" / "Local" / "hermes"
+    )
+    local_app = tmp_path / "LA"
+    assert auth.default_hermes_home(
+        {"LOCALAPPDATA": str(local_app), "HERMES_DATA_DIR_SUFFIX": "-alt"},
+        platform="win32",
+        user_home=home,
+    ) == (local_app / "hermes-alt")
+
+    # Routed profile cannot read launch profile cache or env
+    secondary = tmp_path / "secondary"
+    secondary.mkdir()
+    constants = types.ModuleType("hermes_constants")
+    constants.get_hermes_home = lambda: secondary
+    constants.get_hermes_home_override = lambda: str(secondary)
+    scope = types.ModuleType("agent.secret_scope")
+    scope.serves_routed_profile = lambda: True
+    scope.current_secret_scope_home = lambda: str(secondary)
+    scope.current_secret_scope = lambda: {}
+    with patch.dict(sys.modules, {"hermes_constants": constants, "agent.secret_scope": scope}):
+        assert auth.resolve_api_key() == ("", "muse-code-sub")
+
+
+def test_image_download_upgrades_meta_http_and_rejects_foreign_host(monkeypatch):
+    _, auth, _, _ = _load_media_pkg(monkeypatch, "_test_media_url")
+    assert auth._resolve_target_url(
+        "http://api.meta.ai/v1/3d/job_1/artifacts/a/content",
+        "https://api.meta.ai/v1",
+    ) == "https://api.meta.ai/v1/3d/job_1/artifacts/a/content"
+    with pytest.raises(auth.MetaApiError, match="different host"):
+        auth._resolve_target_url("https://evil.example/a", "https://api.meta.ai/v1")
+    with pytest.raises(auth.MetaApiError, match="non-https"):
+        auth._resolve_target_url("http://evil.example/a", "https://api.meta.ai/v1")
+
+
+def test_image_gen_text_and_edit_paths(tmp_path, monkeypatch):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_img")
+    b64_img = base64.b64encode(b"RIFF\x04\x00\x00\x00WEBP").decode("ascii")
+
+    def respond(record, handler):
+        if record["path"] in ("/v1/images/generations", "/v1/images/edits"):
+            _send_json(handler, {"data": [{"b64_json": b64_img}]})
+        else:
+            _send_json(handler, {"error": {"message": "unexpected"}}, status=404)
+
+    server = _FakeMetaServer(respond)
+    try:
+        gen = providers.MuseCodeImageGenProvider()
+        gen._base_url = server.base_url
+        assert gen.name == "muse-code"
+        assert gen.is_available() is True
+        assert [m["id"] for m in gen.list_models()] == ["muse-image-2.0", "muse-image-1.0"]
+
+        out = gen.generate("a red dot", aspect_ratio="square")
+        assert out["success"] is True
+        assert out["modality"] == "text"
+        assert out["model"] == "muse-image-2.0"
+        assert Path(out["image"]).is_file()
+        sent0 = json.loads(server.requests[0]["body"])
+        assert server.requests[0]["path"] == "/v1/images/generations"
+        assert sent0["size"] == "1024x1024"
+
+        src_png = _tiny_png_file(tmp_path / "src.png")
+        refs = [str(src_png)] + [f"https://example.com/r{i}.png" for i in range(12)]
+        edit = gen.generate("make blue", image_url=str(src_png), reference_image_urls=refs)
+        assert edit["success"] is True
+        assert edit["modality"] == "image"
+        assert edit["reference_count"] == 10
+        sent1 = json.loads(server.requests[1]["body"])
+        assert server.requests[1]["path"] == "/v1/images/edits"
+        assert len(sent1["images"]) == 10
+        assert sent1["images"][0]["image_url"].startswith("data:image/png;base64,")
+    finally:
+        server.close()
+
+
+def test_video_gen_poll_download_and_failure(tmp_path, monkeypatch):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid")
+    state = {"polls": 0, "mode": "ok"}
+
+    def respond(record, handler):
+        if record["method"] == "POST" and record["path"] == "/v1/videos":
+            _send_json(handler, {"id": "vid_123", "status": "queued"})
+        elif record["method"] == "GET" and record["path"] == "/v1/videos/vid_123":
+            state["polls"] += 1
+            if state["mode"] == "fail":
+                _send_json(handler, {"id": "vid_123", "status": "failed", "error": "boom"})
+            elif state["polls"] < 2:
+                _send_json(handler, {"id": "vid_123", "status": "processing"})
+            else:
+                _send_json(handler, {"id": "vid_123", "status": "completed"})
+        elif record["method"] == "GET" and record["path"] == "/v1/videos/vid_123/content":
+            _send_bytes(handler, b"\x00\x00\x00\x18ftypisom", "video/mp4")
+        else:
+            _send_json(handler, {"error": {"message": "unexpected"}}, status=404)
+
+    server = _FakeMetaServer(respond)
+    try:
+        vid = providers.MuseCodeVideoGenProvider()
+        vid._base_url = server.base_url
+        vid._poll_interval_s = 0.01
+        res = vid.generate("orbit", duration=99)
+        assert res["success"] is True
+        assert res["duration"] == 30
+        assert res["job_id"] == "vid_123"
+        assert Path(res["video"]).read_bytes().startswith(b"\x00\x00\x00\x18ftypisom")
+        assert json.loads(server.requests[0]["body"])["duration"] == 30
+
+        state["mode"] = "fail"
+        state["polls"] = 0
+        bad = vid.generate("orbit")
+        assert bad["success"] is False
+        assert bad["error_type"] == "job_failed"
+    finally:
+        server.close()
+
+
+def test_transcription_wav_ogg_and_error_envelope(tmp_path, monkeypatch):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_stt")
+    captured = []
+
+    def respond(record, handler):
+        captured.append(record["body"])
+        _send_json(handler, {"transcript": "hello muse", "audioDurationMs": 240, "turns": []})
+
+    server = _FakeMetaServer(respond)
+    try:
+        stt = providers.MuseCodeTranscriptionProvider()
+        stt._base_url = server.base_url
+        wav = _tiny_wav_file(tmp_path / "sample.wav")
+        res_wav = stt.transcribe(str(wav), mode="DIARIZATION")
+        assert res_wav["success"] is True
+        assert res_wav["transcript"] == "hello muse"
+        assert res_wav["provider"] == "muse-code"
+        assert b'"audioEncoding": "WAV"' in captured[0]
+        assert b'"mode": "DIARIZATION"' in captured[0]
+
+        ogg = tmp_path / "sample.ogg"
+        ogg.write_bytes(b"OggS\x00\x02fake")
+        res_ogg = stt.transcribe(str(ogg))
+        assert res_ogg["success"] is True
+        assert b'"audioEncoding": "OGG_OPUS"' in captured[1]
+
+        missing = stt.transcribe(str(tmp_path / "missing.wav"))
+        assert missing["success"] is False
+        assert missing["transcript"] == ""
+        assert missing["provider"] == "muse-code"
+    finally:
+        server.close()
+
+
+def test_assetgen_3d_tool_checksum_and_foreign_host_refusal(tmp_path, monkeypatch):
+    _write_cache(tmp_path)
+    _, _, _, tools = _load_media_pkg(monkeypatch, "_test_media_3d")
+    mesh = b"glTF\x02\x00\x00\x00fake-mesh"
+    mesh_sha = hashlib.sha256(mesh).hexdigest()
+    state = {"sha": mesh_sha, "dl_host": None}
+
+    def respond(record, handler):
+        if record["method"] == "POST" and record["path"] == "/v1/3d/generation":
+            _send_json(handler, {"id": "3d_job_1", "status": "queued"})
+        elif record["method"] == "GET" and record["path"] == "/v1/3d/3d_job_1":
+            dl_base = state["dl_host"] or server.base_url
+            _send_json(
+                handler,
+                {
+                    "id": "3d_job_1",
+                    "model": "assetgen-nano-1.0",
+                    "status": "completed",
+                    "result": {
+                        "objects": [
+                            {
+                                "id": "obj_1",
+                                "artifacts": [
+                                    {
+                                        "id": "art_1",
+                                        "kind": "mesh",
+                                        "format": "glb",
+                                        "sha256": state["sha"],
+                                        "download_url": f"{dl_base}/3d/3d_job_1/artifacts/art_1/content",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            )
+        elif record["method"] == "GET" and record["path"].endswith("/content"):
+            _send_bytes(handler, mesh, "model/gltf-binary")
+        else:
+            _send_json(handler, {"error": {"message": "unexpected"}}, status=404)
+
+    server = _FakeMetaServer(respond)
+    try:
+        tools._BASE_URL = server.base_url
+        tools._POLL_INTERVAL_SECS = 0.01
+        src_png = _tiny_png_file(tmp_path / "obj.png")
+        out = json.loads(tools.handle_assetgen_3d({"image_path": str(src_png), "format": "glb"}))
+        assert out["success"] is True
+        saved = Path(out["files"][0]["path"])
+        assert saved.read_bytes() == mesh
+        assert out["files"][0]["sha256"] == mesh_sha
+
+        state["sha"] = "0" * 64
+        bad_sha = json.loads(tools.handle_assetgen_3d({"image_path": str(src_png)}))
+        assert bad_sha["success"] is False
+        assert bad_sha["error_type"] == "checksum_mismatch"
+
+        state["sha"] = mesh_sha
+        state["dl_host"] = "https://foreign.example/v1"
+        bad_host = json.loads(tools.handle_assetgen_3d({"image_path": str(src_png)}))
+        assert bad_host["success"] is False
+        assert bad_host["error_type"] == "api_error"
+    finally:
+        server.close()
+
+
+def test_sam_segment_success_and_subscription_unsupported(tmp_path, monkeypatch):
+    _write_cache(tmp_path)
+    _, _, _, tools = _load_media_pkg(monkeypatch, "_test_media_sam")
+    mode = {"unsupported": False}
+
+    def respond(record, handler):
+        assert record["headers"].get("x-tbh-contributor-mode") == "0"
+        if mode["unsupported"]:
+            _send_json(
+                handler,
+                {
+                    "error": {
+                        "code": "model_not_available_for_subscription",
+                        "message": "This model is not available for subscription accounts.",
+                        "type": "invalid_request_error",
+                    }
+                },
+                status=400,
+            )
+        else:
+            _send_json(
+                handler,
+                {
+                    "model": "sam-3.1",
+                    "output_text": '{"masks": []}',
+                    "output": [{"type": "message", "content": [{"type": "text", "text": "ok"}]}],
+                },
+            )
+
+    server = _FakeMetaServer(respond)
+    try:
+        tools._BASE_URL = server.base_url
+        src_png = _tiny_png_file(tmp_path / "scene.png")
+        ok = json.loads(tools.handle_sam_segment({"prompt": "cat", "image_url": str(src_png)}))
+        assert ok["success"] is True
+        assert ok["model"] == "sam-3.1"
+        assert ok["output_text"] == '{"masks": []}'
+
+        mode["unsupported"] = True
+        denied = json.loads(tools.handle_sam_segment({"prompt": "cat", "image_url": str(src_png)}))
+        assert denied["success"] is False
+        assert denied["error_type"] == "subscription_unsupported"
+        assert denied["code"] == "model_not_available_for_subscription"
+    finally:
+        server.close()
+
+
+def test_realtime_voice_probe_rfc6455_handshake_and_rejection(tmp_path, monkeypatch):
+    _write_cache(tmp_path)
+    _, _, _, tools = _load_media_pkg(monkeypatch, "_test_media_ws")
+    mode = {"reject": False}
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                raw = conn.recv(4096).decode("utf-8", "replace")
+                if mode["reject"]:
+                    conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    continue
+                ws_key = ""
+                for line in raw.split("\r\n"):
+                    if line.lower().startswith("sec-websocket-key:"):
+                        ws_key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+                ).decode("ascii")
+                msg = b'{"type":"session.created"}'
+                frame = bytes([0x81, len(msg)]) + msg
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                    + frame
+                )
+                try:
+                    conn.recv(64)
+                except OSError:
+                    pass
+
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        tools._WS_ORIGIN = f"ws://127.0.0.1:{port}/v1"
+        ok = json.loads(tools.handle_realtime_voice_probe({"endpoint": "voice"}))
+        assert ok["success"] is True
+        assert "101" in ok["status_line"]
+        assert ok["initial_event"] == '{"type":"session.created"}'
+
+        mode["reject"] = True
+        bad = json.loads(tools.handle_realtime_voice_probe({"endpoint": "asr"}))
+        assert bad["success"] is False
+        assert bad["error_type"] == "handshake_failed"
+    finally:
+        stop.set()
+        srv.close()
+        worker.join(timeout=2)
+
+
+def test_register_is_probe_safe_and_matches_manifest_tools(monkeypatch):
+    pkg, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_reg")
+    pkg.register(None)
+    pkg.register(object())
+
+    recorded = {"tools": [], "img": [], "vid": [], "stt": []}
+
+    class Ctx:
+        def register_image_gen_provider(self, p):
+            recorded["img"].append(p.name)
+
+        def register_video_gen_provider(self, p):
+            recorded["vid"].append(p.name)
+
+        def register_transcription_provider(self, p):
+            recorded["stt"].append(p.name)
+
+        def register_tool(self, *, name, **kwargs):
+            recorded["tools"].append(name)
+
+    pkg.register(Ctx())
+    assert recorded["tools"] == [
+        "muse_assetgen_3d",
+        "muse_sam_segment",
+        "muse_realtime_voice_probe",
+    ]
+    manifest = (MEDIA_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    for tool_name in recorded["tools"]:
+        assert f"- {tool_name}" in manifest
+    if providers._HAS_IMAGE_GEN:
+        assert recorded["img"] == ["muse-code"]
+    if providers._HAS_VIDEO_GEN:
+        assert recorded["vid"] == ["muse-code"]
+    if providers._HAS_TRANSCRIPTION:
+        assert recorded["stt"] == ["muse-code"]
+    assert os.environ.get("MUSE_CODE_SUB_TOKEN") is None

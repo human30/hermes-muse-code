@@ -38,6 +38,28 @@ login, inference, or deployment is performed.
   cached credentials into the shared process environment or reads an inherited credential pool.
 - Runs stdlib-only: no runtime dependencies beyond the Hermes host.
 
+## Companion media sub-plugin (`muse-code-media`)
+
+Because Hermes loads `kind: model-provider` plugins exclusively through `providers/` (skipping
+`register(ctx)`), non-LLM Muse Code capabilities ship in the sibling `muse-code-media/` directory
+in this repository. It is stdlib-only and reads the same `$HERMES_HOME/muse-code-sub.json` cache:
+
+```bash
+hermes plugins install --force --enable https://github.com/human30/hermes-muse-code#muse-code-media
+```
+
+| Capability | Model(s) | Surface |
+| --- | --- | --- |
+| Image generation & editing | `muse-image-2.0`, `muse-image-1.0` | `image_gen` provider `muse-code` |
+| Video generation | `muse-video-2.0` | `video_gen` provider `muse-code` |
+| Speech-to-text | `muse-voice-transcribe-1.0` | `stt` provider `muse-code` |
+| 3D mesh generation | `assetgen-nano-1.0` | Tool `muse_assetgen_3d` |
+| Segmentation (currently PAYG-only) | `sam-3.1` | Tool `muse_sam_segment` |
+| Realtime voice & ASR WS probe | `muse-realtime-voice-1.0`, `muse-voice-transcribe-1.0` | Tool `muse_realtime_voice_probe` |
+
+`muse_sam_segment` returns a structured `subscription_unsupported` error when Meta restricts
+`sam-3.1` to pay-as-you-go accounts.
+
 ## Requirements
 
 - Hermes Agent `>= 0.23.6` with model-provider discovery and child secret filtering.

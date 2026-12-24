@@ -39,4 +39,5 @@ jobs:
           python-version: "3.11"
       - run: pip install pyyaml==6.0.3 ruff==0.16.8
       - run: python .github/scripts/validate-plugin.py --path .
+      - run: python .github/scripts/validate-plugin.py --path muse-code-media
       - run: ruff check .
