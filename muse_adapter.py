@@ -1090,7 +1090,11 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                             parsed_body.get("tools"), all_tools=True
                         )
                         if len(all_plan.aliases) > len(reverse):
-                            retry = transform_request_body(parsed_body, all_plan)
+                            retry = transform_request_body(
+                                parsed_body,
+                                all_plan,
+                                prompt_cache_retention=config.prompt_cache_retention,
+                            )
                             reverse = all_plan.reverse
                             notes.append(
                                 f"gate refused; retried with all {len(all_plan.aliases)} tools aliased"

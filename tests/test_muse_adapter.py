@@ -927,6 +927,35 @@ def test_proxy_applies_the_profile_fallback_and_keeps_request_override_and_store
     assert "prompt_cache_retention" not in sent[3]
 
 
+def test_all_tools_retry_preserves_prompt_cache_retention():
+    attempts = []
+
+    def respond(record, handler):
+        attempts.append(json.loads(record["body"]))
+        if len(attempts) == 1:
+            _send_json(handler, {"error": {"code": "client_attestation_denied"}}, status=403)
+        else:
+            _send_json(handler, {"output": []})
+
+    upstream = _FakeUpstream(respond)
+    running = adapter.start_adapter(
+        upstream=upstream.origin, ports=(0,), prompt_cache_retention="in_memory"
+    )
+    try:
+        with _post(
+            running.base_url + "/responses",
+            {"tools": [{"type": "function", "name": "custom_tool", "parameters": {}}]},
+        ) as response:
+            assert response.status == 200
+    finally:
+        running.close()
+        upstream.close()
+    assert len(attempts) == 2
+    assert attempts[0]["prompt_cache_retention"] == "in_memory"
+    assert attempts[1]["prompt_cache_retention"] == "in_memory"
+    assert attempts[1]["tools"][0]["name"] == "client_custom_tool"
+
+
 def test_proxy_adds_no_retention_without_a_profile_setting_and_passthrough_skips_it():
     upstream = _FakeUpstream(lambda record, handler: _send_json(handler, {"output": []}))
     plain = adapter.start_adapter(upstream=upstream.origin, ports=(0,))

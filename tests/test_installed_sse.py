@@ -15,7 +15,10 @@ def test_live_assembler_rejects_premature_eof_and_preserves_incomplete(tmp_path)
     assert source
     repo = Path(__file__).resolve().parents[1]
     env = {k: os.environ[k] for k in ("PATH", "LANG", "TMPDIR") if k in os.environ}
-    env.update(HOME=str(tmp_path), HERMES_HOME=str(tmp_path), PYTHONPATH=os.pathsep.join((source, str(repo))))
+    pythonpath = os.pathsep.join(
+        p for p in (source, str(repo), os.environ.get("PYTHONPATH", "")) if p
+    )
+    env.update(HOME=str(tmp_path), HERMES_HOME=str(tmp_path), PYTHONPATH=pythonpath)
     script = r'''
 import json
 import socket
@@ -84,5 +87,5 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Upstream) as upstream:
         upstream.shutdown()
         thread.join(timeout=2)
 '''
-    run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=35, check=False)
+    run = subprocess.run([os.environ.get("HERMES_TEST_PYTHON", sys.executable), "-c", script], env=env, capture_output=True, text=True, timeout=35, check=False)
     assert run.returncode == 0, run.stderr

@@ -33,9 +33,9 @@ import stat
 from pathlib import Path
 
 if __package__:
-    from .cache_path import resolve_cache_path
+    from .cache_path import default_hermes_home, resolve_cache_path
 else:
-    from cache_path import resolve_cache_path
+    from cache_path import default_hermes_home, resolve_cache_path
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ def _credential_scope():
     try:
         from hermes_constants import get_hermes_home, get_hermes_home_override
     except ImportError:
-        return Path(os.getenv("HERMES_HOME") or Path.home() / ".hermes"), os.environ, False
+        return default_hermes_home(), os.environ, False
     override = get_hermes_home_override()
     home = get_hermes_home()
     try:
@@ -293,6 +293,7 @@ def register(ctx) -> None:
 _META_WIRE_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 _EMBER_11 = "muse-ember-1.1"
 _EMBER_EFFORTS = (*_META_WIRE_EFFORTS, "max")
+_SPARK_12_MODELS = frozenset({"muse-spark-1.2", "muse-spark-1.2-contributor"})
 # Official limits: https://dev.meta.ai/docs/muse-ember. The provider's per-request
 # output budget and supported input transport stay narrower than these model limits.
 _EMBER_CAPABILITIES = {
@@ -385,6 +386,7 @@ if _HERMES_AVAILABLE:
         _NON_CHAT_PREFIXES = (
             "sam-",
             "muse-image-",
+            "muse-video-",
             "muse-voice-",
             "muse-realtime-voice-",
             "assetgen-",
@@ -454,7 +456,7 @@ if _HERMES_AVAILABLE:
         def supported_reasoning_efforts(self, model):
             if model in _EMBER_CAPABILITIES:
                 return _EMBER_EFFORTS
-            if model in self.fallback_models:
+            if model in self.fallback_models or model in _SPARK_12_MODELS:
                 return _META_WIRE_EFFORTS
             return None
 

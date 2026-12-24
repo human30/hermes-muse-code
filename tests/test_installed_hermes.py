@@ -81,7 +81,7 @@ with patch.object(socket.socket, "connect", deny), patch.object(socket.socket, "
     env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "LANG", "TMPDIR") if k in os.environ}
     env.update(HOME=str(tmp_path), HERMES_HOME=str(root), PYTHONPATH=source + os.pathsep + env.get("PYTHONPATH", ""),
                HERMES_EXPECTED_UNSET=os.getenv("HERMES_EXPECTED_UNSET", "medium"))
-    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run([os.environ.get("HERMES_TEST_PYTHON", sys.executable), "-c", script], env=env, capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     print(result.stdout.strip())
 
@@ -134,6 +134,6 @@ assert saved == runtime["base_url"] == owned
     env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "LANG", "TMPDIR") if k in os.environ}
     env.update(HOME=str(tmp_path), HERMES_HOME=str(root), MUSE_CODE_SUB_TOKEN="synthetic-test",
                PYTHONPATH=source + os.pathsep + env.get("PYTHONPATH", ""))
-    run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True,
+    run = subprocess.run([os.environ.get("HERMES_TEST_PYTHON", sys.executable), "-c", script], env=env, capture_output=True,
                          text=True, timeout=30, cwd=tmp_path)
     assert run.returncode == 0, run.stderr

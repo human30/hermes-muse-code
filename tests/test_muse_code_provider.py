@@ -142,6 +142,10 @@ def test_ember_11_fallback_has_context_and_reasoning_metadata(tmp_path, monkeypa
     assert profile.build_api_kwargs_extras(model="muse-ember-1.0")[1] == {"reasoning_effort": "medium"}
     assert profile.supported_reasoning_efforts("muse-ember-1.0") == profile.supported_reasoning_efforts(model)
     assert profile.model_capabilities["muse-ember-1.0"] == profile.model_capabilities[model]
+    for spark_12 in ("muse-spark-1.2", "muse-spark-1.2-contributor"):
+        assert profile.supported_reasoning_efforts(spark_12) == (
+            "minimal", "low", "medium", "high", "xhigh"
+        )
     assert profile.supported_reasoning_efforts("muse-synthetic-future") is None
     assert "muse-synthetic-future" not in profile.model_capabilities
 
@@ -578,6 +582,7 @@ def test_fetch_models_admits_live_catalog_dynamically(tmp_path, monkeypatch):
         "muse-nova-9.9",
         "sam-3.1",
         "muse-image-1.0",
+        "muse-video-2.0",
         "muse-voice-transcribe-1.0",
         "muse-realtime-voice-1.0",
     ]
@@ -850,6 +855,19 @@ def test_resolve_cache_path_hardens_whitespace_nul_and_home_dir(tmp_path):
     assert module.resolve_cache_path(tmp_path, "bad\x00name") is None
     assert module.resolve_cache_path(tmp_path, ".", confined=True) is None
     assert module.resolve_cache_path(tmp_path, str(tmp_path), confined=True) is None
+
+
+def test_default_hermes_home_respects_platform_and_overrides(tmp_path):
+    module, _ = _load_plugin()
+    home = tmp_path / "user"
+    explicit = tmp_path / "explicit-home"
+    local_appdata = tmp_path / "LocalAppData"
+    assert module.default_hermes_home({"HERMES_HOME": str(explicit)}, platform="win32", user_home=home) == explicit
+    assert module.default_hermes_home({}, platform="darwin", user_home=home) == home / ".hermes"
+    assert module.default_hermes_home({"HERMES_DATA_DIR_SUFFIX": "-dev"}, platform="linux", user_home=home) == home / ".hermes-dev"
+    assert module.default_hermes_home({"LOCALAPPDATA": str(local_appdata)}, platform="win32", user_home=home) == local_appdata / "hermes"
+    assert module.default_hermes_home({}, platform="win32", user_home=home) == home / "AppData" / "Local" / "hermes"
+    assert module.default_hermes_home({"LOCALAPPDATA": str(local_appdata), "HERMES_DATA_DIR_SUFFIX": "-beta"}, platform="win32", user_home=home) == local_appdata / "hermes-beta"
 
 
 def test_malformed_hermes_config_does_not_crash_adapter_or_shared_cache():

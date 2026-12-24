@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Filtered `muse-video-*` non-chat models out of live `fetch_models()` discovery.
+- Resolved the default Hermes home per platform (including Windows `%LOCALAPPDATA%\hermes` and
+  `HERMES_DATA_DIR_SUFFIX`) in fallback and standalone login paths.
+- Preserved `prompt_cache_retention` on the one-shot all-tools retry after a 403
+  `client_attestation_denied` refusal.
+- Recognized `muse-spark-1.2` and `muse-spark-1.2-contributor` in `supported_reasoning_efforts()`.
+- Preserved caller `PYTHONPATH` and honored `HERMES_TEST_PYTHON` in the Hermes integration tests.
 - Replaced `select.select` with `selectors.DefaultSelector` in the SSE disconnect watcher to avoid
   false stream cancellations above `FD_SETSIZE` (1024 file descriptors).
 - Restored multi-line `data:` SSE frames, collected `response.function_call_arguments.done`

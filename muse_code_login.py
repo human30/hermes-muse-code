@@ -552,9 +552,9 @@ def main(argv=None, *, open_browser=True):
         except ValueError as exc:
             parser.error(str(exc))
     else:
-        from cache_path import resolve_cache_path
+        from cache_path import default_hermes_home, resolve_cache_path
 
-        home = os.getenv("HERMES_HOME", "").strip() or os.path.join(os.path.expanduser("~"), ".hermes")
+        home = default_hermes_home()
         confined_home = None
         cache = resolve_cache_path(home, args.cache or os.getenv("MUSE_CODE_SUB_CREDENTIALS", "").strip())
     if not cache:
