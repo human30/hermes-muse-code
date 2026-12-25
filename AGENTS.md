@@ -12,6 +12,7 @@ plugins (`dsh-muse-code`, `openclaw-muse-code`, `opencode-muse-auth`).
 
 - `__init__.py` — directory-plugin entry point and provider profile; registers on import.
 - `muse_code_login.py` — one-time Meta device-code login and key mint; standard library only.
+- `muse_usage.py` — subscription quota: parser, private store and official CLI reader; standard library only.
 - `plugin.yaml` — Hermes plugin manifest (name, version, required Hermes version).
 - `tests/` — hermetic `pytest` suite; new behavior needs a test.
 - `.github/scripts/validate-plugin.py` — local copy of the upstream plugin admission checks.

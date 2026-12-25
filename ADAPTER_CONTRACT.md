@@ -167,3 +167,14 @@ The diagnostics report the running adapter's `ADAPTER_VERSION`. A refused reques
 (HTTP 400 or above) also logs one line at the host's warning level with the method, path, status,
 adapter version, port, pid and the rules that fired. Neither the log line nor the health answer
 carries a request body, a response body, or a credential.
+
+### Quota event (opt-in)
+
+Meta sends a `response.subscription_usage` event with a streamed `/v1/responses` answer. The adapter
+relays it like any other event. A host can pass `usage_sink` to `start_adapter`; the sink then also
+receives the request's `Authorization` header and the data of that one event, after it was relayed.
+A sink that fails is logged by its error type only and never changes the answer. The adapter keeps
+neither value. The sink of this plugin stores percentages, reset times and the time of the reading
+under a hash of the key, never the key, the plan id or any other part of the answer. This is
+diagnostics, not a wire rule: requests and answers are the same with and without a sink, so
+`ADAPTER_VERSION` does not change.
