@@ -33,7 +33,9 @@ login, inference, or deployment is performed.
 - Uses explicit device-code authentication (RFC 8628) without persisting the OAuth access token.
 - Discovers model IDs from the provider catalog and filters known non-chat model families.
   A static fallback list is available when live discovery cannot run. A listed model is not a
-  guarantee of access, and the Hermes picker has the limitations described below.
+  guarantee of access.
+- Shows the 5-hour and weekly quota beside the provider in the model picker of Hermes Desktop,
+  and in `/usage`. See [Quota](#quota).
 - Resolves the key from the active profile's auth scope or cache on demand. It never exports
   cached credentials into the shared process environment or reads an inherited credential pool.
 - Runs stdlib-only: no runtime dependencies beyond the Hermes host.
@@ -88,23 +90,43 @@ normal TLS verification. A TLS-encrypted proxy endpoint itself (`https://` proxy
 
 ### Model picker compatibility
 
-Some Hermes versions recognize the plugin during inference setup but omit its native picker row
-when the device cache is the only auth source. Settings-only providers without a URL or key may
-then be grouped together. If the other provider does not declare the same API mode, an explicit
-mode and model list can display a separate **configuration** row:
+A device login gets the native **Muse Code (subscription)** row, the same kind of row as a
+built-in provider. Hermes lists a provider for a key in the environment or a row of its
+credential pool, so the plugin adds a pool row that says "this profile has a login". The row
+never holds the key: Hermes saves it without a value, requests refuse it, and it goes away in a
+profile that has no login of its own. `hermes auth list` shows it as `Muse Code login`.
 
-```yaml
-providers:
-  muse-code:
-    api_mode: codex_responses
-    models:
-      - muse-ember-1.1
-```
+An earlier `providers.muse-code` entry with `api_mode` and `models`, made to show a
+**configuration** row, is no longer needed. Hermes shows the native row instead. Keep the entry
+only for the settings below.
 
-This is not a native authenticated row and does not prove that the subscription can be used for
-inference. It does not resolve grouping with another keyless entry sharing the same API mode,
-nor change the credential policy. The [Hermes core issue draft](docs/hermes-picker-issue-draft.md)
-describes both current limitations; the characterization tests deliberately pin them.
+Without a login there is no native row, and Hermes can still group settings-only providers that
+have neither a URL nor a key. The [Hermes core issue draft](docs/hermes-picker-issue-draft.md)
+describes that limitation; a characterization test pins it.
+
+### Quota
+
+The model picker of Hermes Desktop shows the tightest window, like `88% left`, and lists the
+5-hour and the weekly window with their reset times when you point at it. `/usage` shows the same.
+Reading the quota never starts a model turn. It comes from two places:
+
+- **Each Muse answer in Hermes.** Meta sends the current quota with the answer. The plugin keeps
+  that number; it sends no request of its own.
+- **The official Muse Code CLI**, if it is installed (1.4.13 or newer) and signed in to the same
+  Meta account. When a picker opens and the last number is older than two minutes, the plugin runs
+  Meta's read-only `muse usage --json`. An older CLI, or one signed in to another account, is
+  never asked.
+
+Only a number from the last 15 minutes is shown as the current quota. After that the picker shows
+none, and `/usage` gives the last one with its date. Without the CLI this means that the quota
+appears after the first Muse answer. A `MUSE_CODE_SUB_TOKEN` always works this way, because the
+plugin cannot tell which account the token belongs to.
+
+The numbers are in `cache/muse-code-usage.json` of the root Hermes home, readable only by you:
+percentages, reset times and the time of the reading, filed under a hash of the key. Each profile
+sees only the quota of its own login. The CLI quota command is documented by
+[Meta](https://dev.meta.ai/docs/muse-code/subscriptions); the number sent with an answer is not, and
+may change without notice. The quota then disappears and nothing else changes.
 
 ### Responses options
 
@@ -125,10 +147,11 @@ efforts, but that transport chooses its own default before the request is sent.
 ## Privacy and security
 
 The owner-only local cache stores the inference key and account metadata, not the OAuth access
-token. The plugin does not export cached credentials to the shared process environment or auto-seed
-the Hermes credential pool. Treat the cache as sensitive: do not commit, share, or mount it into a
-tool sandbox. The adapter listens on loopback. Its diagnostic lines can include the request path
-and rule names; keep credentials and personal data out of paths and do not post raw diagnostics.
+token. The plugin does not export cached credentials to the shared process environment or put them
+in the Hermes credential pool; the pool row it adds is a reference without the key. Treat the cache
+as sensitive: do not commit, share, or mount it into a tool sandbox. The adapter listens on
+loopback. Its diagnostic lines can include the request path and rule names; keep credentials and
+personal data out of paths and do not post raw diagnostics.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting,
 [AUTH_CONTRACT.md](AUTH_CONTRACT.md) (login), and [ADAPTER_CONTRACT.md](ADAPTER_CONTRACT.md)

@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The model picker of Hermes Desktop and `/usage` show the 5-hour and weekly subscription quota. It
+  is taken from Meta's answers, or from `muse usage` of the official CLI when that is signed in to the
+  same account. Reading it starts no model turn. Only a reading of the last 15 minutes counts as
+  current, and each profile sees its own login only.
+- A device login gets a native row in the model picker without `providers.muse-code` settings. The
+  plugin adds a pool row that refers to the login and does not contain the key.
 - Companion stdlib-only sub-plugin `muse-code-media/` (installable via `#muse-code-media`) sharing
   `$HERMES_HOME/muse-code-sub.json`: registers `muse-code` backends for `image_gen`
   (`muse-image-2.0` / `1.0`, generation + multi-ref editing), `video_gen` (`muse-video-2.0`), and

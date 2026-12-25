@@ -24,17 +24,22 @@ The Hermes imports are guarded: outside the Hermes runtime (pytest
 collection, linters) the module stays importable and registers nothing.
 """
 
+import functools
 import hmac
 import json
 import logging
 import os
 import re
 import stat
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
+    from . import muse_usage
     from .cache_path import default_hermes_home, resolve_cache_path
 else:
+    import muse_usage
     from cache_path import default_hermes_home, resolve_cache_path
 
 logger = logging.getLogger(__name__)
@@ -45,6 +50,8 @@ CREDENTIALS_FILENAME = "muse-code-sub.json"
 # Direct catalog endpoint; inference must pass through the consent adapter.
 DEFAULT_BASE_URL = "https://api.meta.ai/v1"
 _MAX_CACHE_BYTES = 64 * 1024
+# Pool row that stands for the device login. Hermes keeps no secret of such a row.
+_LOGIN_SOURCE = "device_code"
 
 try:
     from providers import register_provider
@@ -153,31 +160,45 @@ def _read_bounded_json_fd(fd: int):
     return json.loads(raw)
 
 
-def _read_root_device_cache(home: Path) -> str:
+def _cache_account(blob) -> tuple[str, str]:
+    """``(email, account id)`` of a cached login, to compare with another login. Never shown or logged."""
+    if not isinstance(blob, dict):
+        return "", ""
+    email, account = blob.get("email"), blob.get("accountId")
+    email = email.strip().lower() if isinstance(email, str) else ""
+    account = account.strip() if isinstance(account, str) else ""
+    # The login step stores the email as the id when Meta sends no id.
+    return email, "" if account.lower() == email else account
+
+
+def _read_root_device_blob(home: Path):
     from hermes_constants import get_default_hermes_root
 
     if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK") and hasattr(os, "geteuid")):
         logger.warning("Muse Code shared cache is unsupported on this platform: cannot verify ownership and safe file access")
-        return ""
+        return None
     path = get_default_hermes_root(home=home) / CREDENTIALS_FILENAME
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
             os.close(fd)
-            return ""
+            return None
     except Exception:
         os.close(fd)
         raise
-    return _cache_key(_read_bounded_json_fd(fd))
+    return _read_bounded_json_fd(fd)
 
 
-def read_cached_key() -> str:
-    """Read the profile-local cache without publishing its key to the environment."""
+def _read_root_device_cache(home: Path) -> str:
+    return _cache_key(_read_root_device_blob(home))
+
+
+def _read_cached_blob():
     try:
         path = default_credentials_path()
         if path is None:
-            return ""
+            return None
         if hasattr(os, "O_NOFOLLOW"):
             flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
             fd = os.open(path, flags)
@@ -185,32 +206,94 @@ def read_cached_key() -> str:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     os.close(fd)
-                    return ""
+                    return None
             except Exception:
                 os.close(fd)
                 raise
-            blob = _read_bounded_json_fd(fd)
+            return _read_bounded_json_fd(fd)
         else:
             pre = os.lstat(path)
             if not stat.S_ISREG(pre.st_mode) or pre.st_nlink != 1:
-                return ""
+                return None
             with open(path, encoding="utf-8") as fh:
                 info = os.fstat(fh.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    return ""
+                    return None
                 raw = fh.read(_MAX_CACHE_BYTES + 1)
                 if len(raw) > _MAX_CACHE_BYTES:
-                    return ""
-                blob = json.loads(raw)
+                    return None
+                return json.loads(raw)
     except (OSError, ValueError, RuntimeError):
-        return ""
-    return _cache_key(blob)
+        return None
+
+
+def read_cached_key() -> str:
+    """Read the profile-local cache without publishing its key to the environment."""
+    return _cache_key(_read_cached_blob())
 
 
 def _explicit_env_key() -> str:
     _, scope, _ = _credential_scope()
     value = str(scope.get(ENV_VAR, "")).strip()
     return "" if value.startswith("op://") else value
+
+
+def _login_reference(key: str) -> str:
+    """What the pool row carries in place of the key. It changes when the login changes."""
+    return f"muse-code-login:{muse_usage.fingerprint(key)[:16]}"
+
+
+def _login_account(source: str) -> tuple[str, str]:
+    """The account of the cached device login, so that another account's CLI is never asked."""
+    if source != "muse-code-root-device-cache":
+        return _cache_account(_read_cached_blob())
+    home, _, _ = _credential_scope()
+    try:
+        return _cache_account(_read_root_device_blob(home)) if home is not None else ("", "")
+    except (OSError, ValueError, RuntimeError, ImportError):
+        return "", ""
+
+
+def _usage_store() -> Path | None:
+    """One quota file per Hermes root: the adapter serves every profile, and rows are filed by key."""
+    home, _, _ = _credential_scope()
+    if home is None:
+        return None
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        home = get_default_hermes_root(home=home)
+    except (ImportError, OSError, RuntimeError):
+        pass
+    return Path(home) / "cache" / muse_usage.STORE_FILENAME
+
+
+def _usage_snapshot(reading):
+    """Hermes' account-usage snapshot. Only a recent reading becomes a gauge.
+
+    The model picker draws every window it gets as the current quota, without the
+    time of the reading. An older reading is therefore a dated line of text.
+    """
+    from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+
+    now = time.time()
+    current = reading.current(now) if reading is not None else ()
+    observed = datetime.fromtimestamp(reading.observed_at if current else now, tz=timezone.utc)
+    shared = {"provider": "muse-code", "source": "muse_code_subscription", "fetched_at": observed,
+              "title": "Muse Code quota"}
+    if not current:
+        return AccountUsageSnapshot(**shared, unavailable_reason=(
+            "no current reading. Meta reports the quota with each Muse answer in Hermes; the Muse Code CLI "
+            "(1.4.13 or newer, same account) can report it at any time"))
+    if now - reading.observed_at > muse_usage.LIVE_S:
+        figures = ", ".join(f"{w.label} {round(w.used_percent)}% used" for w in current)
+        return AccountUsageSnapshot(**shared, details=(
+            f"Last measured {observed.astimezone():%Y-%m-%d %H:%M}, may have changed since: {figures}",))
+    return AccountUsageSnapshot(**shared, windows=tuple(
+        AccountUsageWindow(
+            label=w.label, used_percent=w.used_percent,
+            reset_at=datetime.fromtimestamp(w.resets_at, tz=timezone.utc) if w.resets_at is not None else None)
+        for w in current))
 
 
 def _saved_adapter_port(model) -> int | None:
@@ -257,10 +340,12 @@ def _adapter_base_url() -> str:
             retention = value
         elif value is not None:
             logger.warning("Ignoring unsupported Muse Code prompt_cache_retention")
+    store = _usage_store()
     try:
         adapter = _start_adapter(
             log=logger.debug, error_log=logger.warning, prompt_cache_retention=retention,
             required_port=saved_port,
+            usage_sink=functools.partial(muse_usage.observe, store) if store is not None else None,
         )
     except Exception as error:
         if saved_port is not None:
@@ -369,6 +454,13 @@ def _auth_handler(action, args):
         raise SystemExit(str(exc)) from None
     if _run_browser_login(open_browser=not getattr(args, "no_browser", False)) != 0:
         raise SystemExit("Muse Code login failed.")
+    try:
+        from hermes_cli.auth import unsuppress_credential_source
+    except ImportError:
+        pass
+    else:
+        # A new login shows its row again after an earlier ``hermes auth remove``.
+        unsuppress_credential_source("muse-code", _LOGIN_SOURCE)
     return True
 
 
@@ -422,8 +514,46 @@ if _HERMES_AVAILABLE:
             return ""
 
         def seed_pool_credentials(self, *, suppressed_sources, explicitly_configured):
-            """Do not seed the generic pool with a profile-owned subscription key."""
-            return []
+            """Tell Hermes that this profile has a device login, without handing over its key.
+
+            Hermes lists a provider in its native model picker, where the quota is
+            shown, for a key in the environment or a pool row. The row holds a
+            reference, never the key: ``prepare_pool_entry`` refuses it for requests,
+            Hermes saves such a row without its value, and drops it again in a
+            profile that has no login of its own.
+            """
+            if _LOGIN_SOURCE in suppressed_sources or _explicit_env_key():
+                return []
+            owned, _ = self.resolve_api_key_secret()
+            if not owned:
+                return []
+            return [{"source": _LOGIN_SOURCE, "access_token": _login_reference(owned),
+                     "base_url": DEFAULT_BASE_URL, "label": "Muse Code login"}]
+
+        def remove_credential_source(self, source):
+            """``hermes auth remove`` hides the row; the login itself is a file of this plugin."""
+            if source != _LOGIN_SOURCE:
+                return None
+            return (source,), (
+                "The Muse Code login file is still there and still works. Delete it to sign this profile "
+                "out, or run `hermes auth add muse-code` to list the login again.",)
+
+        def account_usage_policy(self):
+            """Read when a picker opens or ``/usage`` asks. Never poll in the background."""
+            return {"fetch_mode": "on_demand"}
+
+        def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
+            """The 5-hour and weekly quota of the login in use. It starts no model turn."""
+            owned, source = self.resolve_api_key_secret()
+            key, account = owned, ("", "")
+            if isinstance(api_key, str) and api_key and owned and not (
+                    hmac.compare_digest(api_key.encode(), owned.encode()) or api_key == _login_reference(owned)):
+                key = api_key  # Another login's request: only what that key itself was told.
+            elif owned and source != ENV_VAR:
+                account = _login_account(source)
+            if not key:
+                return None
+            return _usage_snapshot(muse_usage.read(_usage_store(), key, account))
 
         def fetch_models(
             self,

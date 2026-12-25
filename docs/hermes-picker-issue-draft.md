@@ -9,6 +9,10 @@ Both reproduce in an isolated `HOME` / `HERMES_HOME` with synthetic credentials 
 
 ## A. Provider-owned credential is not recognized by picker discovery
 
+This plugin no longer needs a fix for A: it seeds a pool row that refers to the login without
+containing the key. The steps below describe a plugin that follows the documented
+`resolve_api_key_secret()` hook alone.
+
 1. Register a model-provider plugin using the supported provider-owned `resolve_api_key_secret()` hook. It should read only the bound profile's synthetic cache and return the secret/source pair, or an authoritative empty result. Do not export an environment variable or seed a pool entry.
 2. In the same profile, resolve the provider and query its status. Both recognize the plugin, and auth status reports configured.
 3. Build the picker with `explicit_only` and no live provider refresh. Its authenticated/native provider row is missing.

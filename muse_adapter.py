@@ -17,7 +17,9 @@ and bump ``ADAPTER_VERSION`` with that file.
 
 No credential, request body or response body is ever logged or persisted: the
 optional diagnostic line carries only the method, the path, the upstream status
-and the names of the rules that fired.
+and the names of the rules that fired. The one exception is opt-in: a host that
+passes ``usage_sink`` receives Meta's subscription quota event and the credential
+it belongs to (see ADAPTER_CONTRACT.md); the adapter itself keeps neither.
 """
 
 from __future__ import annotations
@@ -124,6 +126,7 @@ _MAX_CHUNK_LINE_BYTES = 65536
 _MAX_TRAILER_LINES = 64
 _MAX_HEALTH_BYTES = 64 * 1024
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
+_USAGE_EVENT = "response.subscription_usage"
 
 
 class _ClientRequestError(Exception):
@@ -597,6 +600,7 @@ class _AdapterConfig:
     log: Callable[[str], None] | None
     prompt_cache_retention: str | None = None
     error_log: Callable[[str], None] | None = None
+    usage_sink: Callable[[str, str], None] | None = None
 
 
 class _AdapterServer(http.server.ThreadingHTTPServer):
@@ -1220,8 +1224,13 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                         self._send_truncation_error()
                         return
                     terminal |= _responses_terminal_frame(data)
-                    self.wfile.write(("\n".join((*adapted_frame, line)) + "\n").encode("utf-8"))
-                    self.wfile.flush()
+                    try:
+                        self.wfile.write(("\n".join((*adapted_frame, line)) + "\n").encode("utf-8"))
+                        self.wfile.flush()
+                    finally:
+                        # The client may have left already; the reading is still good.
+                        if _USAGE_EVENT in data:
+                            self._report_usage(data)
                     frame.clear()
                     frame_bytes = 0
                 else:
@@ -1241,6 +1250,16 @@ class _AdapterHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
         elif not terminal:
             self._send_truncation_error()
+
+    def _report_usage(self, data: str) -> None:
+        """Hand Meta's quota event to the host. It must never break or fail the answer."""
+        sink = self.server.config.usage_sink  # type: ignore[attr-defined]
+        if sink is None:
+            return
+        try:
+            sink(self.headers.get("Authorization") or "", data)
+        except Exception as error:  # noqa: BLE001 - optional telemetry
+            _log(self.server.config, f"muse-code adapter: quota event dropped ({type(error).__name__})")  # type: ignore[attr-defined]
 
     def _send_truncation_error(self):
         # Never relay an unfinished event ahead of the error: invalid JSON or a
@@ -1405,6 +1424,7 @@ def start_adapter(
     error_log: Callable[[str], None] | None = None,
     passthrough: bool | None = None,
     prompt_cache_retention: str | None = None,
+    usage_sink: Callable[[str, str], None] | None = None,
 ) -> RunningAdapter:
     """Start the loopback adapter, or return the one already running.
 
@@ -1415,9 +1435,10 @@ def start_adapter(
     requires an exact port. Never substitute a different listener in that case.
 
     ``log`` receives the per-request diagnostic line; ``error_log`` receives the
-    same shape for refused requests and defaults to ``log``. Neither callback is
-    part of the identity key: an already-running adapter keeps the callbacks it
-    was started with.
+    same shape for refused requests and defaults to ``log``. ``usage_sink`` receives
+    ``(Authorization header, event data)`` for each subscription quota event. No
+    callback is part of the identity key: an already-running adapter keeps the
+    callbacks it was started with.
 
     ``passthrough`` defaults to ``MUSE_CODE_ADAPTER=off``: the proxy stays in
     place, the wire rules are skipped.
@@ -1452,6 +1473,7 @@ def start_adapter(
             log=log,
             prompt_cache_retention=resolved_retention,
             error_log=error_log if error_log is not None else log,
+            usage_sink=usage_sink,
         )
         server: _AdapterServer | None = None
         last_error: OSError | None = None
