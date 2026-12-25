@@ -80,7 +80,8 @@ hermes plugins install --force --enable https://github.com/human30/hermes-muse-c
   one day at the latest. Continuing a video that Muse made uploads nothing.
 - **Speech-to-text:** Meta takes mono 16-bit WAV at 16 or 24 kHz. Install `ffmpeg` to use other
   formats, including voice notes. Recordings over 10 minutes are cut at a pause and sent as
-  several requests, up to about 3.9 hours.
+  several requests, up to about 3.9 hours. The provider checks for empty or truncated PCM WAV
+  recordings before uploading any audio.
 
 The optional settings of the media providers go in `config.yaml`:
 

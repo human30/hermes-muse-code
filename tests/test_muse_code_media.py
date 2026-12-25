@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1083,6 +1084,33 @@ def test_recent_video_jobs_are_listed(tmp_path, monkeypatch, scripted):
         "success": True,
         "jobs": [{"job_id": "vid_9", "status": "completed", "prompt": "x" * 200}],
     }
+
+
+@pytest.mark.parametrize("declared_secs", [0, 1, 621])
+def test_empty_or_truncated_wav_is_rejected_before_upload(
+    tmp_path, monkeypatch, scripted, declared_secs
+):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_stt_incomplete")
+    api = scripted(submit=[{"transcript": "unexpected"}])
+    stt = providers.MuseCodeTranscriptionProvider()
+    stt._base_url = api.base_url
+    path = tmp_path / "incomplete.wav"
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.setnframes(declared_secs * 16000)
+        # Keep the original header as if the recording were interrupted mid-write.
+        wav.writeframesraw(b"\x00\x00" * (320 if declared_secs else 0))
+        path.write_bytes(buffer.getvalue())
+
+    result = stt.transcribe(str(path))
+    assert len(api.requests) == 0
+    assert result["success"] is False
+    assert result["transcript"] == ""
+    assert ("truncated" if declared_secs else "empty") in result["error"]
 
 
 def test_long_recording_is_cut_at_a_pause(tmp_path, monkeypatch, scripted):

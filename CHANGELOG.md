@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Muse transcription rejects empty or truncated PCM WAV recordings before uploading any part.
 - `muse-code-media` video requests use the documented fields (`ratio`, `reference_images`) and
   offer only what the API takes: six aspect ratios, 720p and up to 20 images.
 - A video or 3D job survives transient errors while it is polled and downloaded. Errors that remain

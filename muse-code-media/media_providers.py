@@ -922,14 +922,6 @@ def _is_asr_wav(path: Path) -> bool:
         return False
 
 
-def _wav_secs(raw: bytes) -> float:
-    try:
-        with wave.open(io.BytesIO(raw), "rb") as wav:
-            return wav.getnframes() / wav.getframerate()
-    except (wave.Error, EOFError, ZeroDivisionError):
-        return 0.0
-
-
 def _quietest_frame(pcm: bytes, start: int, end: int, rate: int) -> int:
     """The middle of the quietest 0.2 seconds between two frames of mono 16-bit audio."""
     samples = array("h", pcm[2 * start : 2 * end])
@@ -944,14 +936,22 @@ def _quietest_frame(pcm: bytes, start: int, end: int, rate: int) -> int:
 
 def _split_wav(raw: bytes) -> list[tuple[int, bytes]]:
     """Cut a mono 16-bit WAV into parts Meta takes, each with its start in milliseconds."""
-    if _wav_secs(raw) <= _MAX_ASR_SECS:
-        return [(0, raw)]
     with wave.open(io.BytesIO(raw), "rb") as wav:
         rate, frames = wav.getframerate(), wav.getnframes()
+        if not frames:
+            raise ValueError("the WAV recording is empty")
+        if frames > rate * (_MAX_ASR_SECS - _ASR_CUT_WINDOW_SECS) * _MAX_ASR_PARTS:
+            hours = (_MAX_ASR_SECS - _ASR_CUT_WINDOW_SECS) * _MAX_ASR_PARTS / 3600
+            raise ValueError(f"the recording is longer than {hours:.1f} hours; split it first")
+        # The header can outlive an interrupted recording. Check the last declared
+        # frame without copying all the samples of a single-part recording.
+        wav.setpos(frames - 1)
+        if len(wav.readframes(1)) != 2:
+            raise ValueError("the WAV recording is truncated")
+        if frames <= rate * _MAX_ASR_SECS:
+            return [(0, raw)]
+        wav.rewind()
         pcm = wav.readframes(frames)
-    if frames > rate * (_MAX_ASR_SECS - _ASR_CUT_WINDOW_SECS) * _MAX_ASR_PARTS:
-        hours = (_MAX_ASR_SECS - _ASR_CUT_WINDOW_SECS) * _MAX_ASR_PARTS / 3600
-        raise ValueError(f"the recording is longer than {hours:.1f} hours; split it first")
     parts, start = [], 0
     while start < frames:
         end = start + rate * _MAX_ASR_SECS
