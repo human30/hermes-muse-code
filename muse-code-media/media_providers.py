@@ -7,6 +7,7 @@ Stdlib only. Reads the active profile's Muse Code subscription credential via
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import logging
@@ -14,9 +15,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.parse
 import wave
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +41,18 @@ if __package__:
         poll_job,
         resolve_api_key,
     )
+    from .video_inputs import (
+        MAX_AUDIOS,
+        MAX_CLIP_SECS,
+        MAX_CLIPS,
+        RATIO_SIZES,
+        ClipUploads,
+        audio_references,
+        fit_clip,
+        image_ratio,
+        nearest_ratio,
+        probe_clip,
+    )
 else:
     from auth_cache import (
         DEFAULT_BASE_URL,
@@ -53,6 +69,18 @@ else:
         job_succeeded,
         poll_job,
         resolve_api_key,
+    )
+    from video_inputs import (
+        MAX_AUDIOS,
+        MAX_CLIP_SECS,
+        MAX_CLIPS,
+        RATIO_SIZES,
+        ClipUploads,
+        audio_references,
+        fit_clip,
+        image_ratio,
+        nearest_ratio,
+        probe_clip,
     )
 
 logger = logging.getLogger(__name__)
@@ -87,13 +115,15 @@ _VIDEO_MODELS = (
         "id": "muse-video-2.0",
         "display": "Muse Video 2.0",
         "speed": "~1-4min",
-        "strengths": "720p video with sound (4-30s) from text and up to 20 reference images",
+        "strengths": "720p video with sound (4-30s) from text, images, clips and audio; "
+        "continues and edits clips",
     },
 )
 # The values POST /v1/videos documents. It names the aspect ratio field ``ratio``.
-_VIDEO_RATIOS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9")
+_VIDEO_RATIOS = tuple(RATIO_SIZES)
 _VIDEO_RESOLUTIONS = ("720p",)
 _MAX_VIDEO_REFERENCE_IMAGES = 20
+_VIDEO_JOB_FIELDS = ("status", "created_at", "completed_at", "duration", "ratio", "prompt")
 
 _DEFAULT_STT_MODEL = "muse-voice-transcribe-1.0"
 _STT_MODELS = (
@@ -106,6 +136,10 @@ _STT_MODELS = (
 _ASR_WAV_RATES = (16000, 24000)
 _MAX_ASR_BYTES = 32 * 1024 * 1024
 _MAX_ASR_SECS = 600
+# A longer recording is cut at the quietest moment of the last seconds before the limit.
+_ASR_CUT_WINDOW_SECS = 20
+_MAX_ASR_PARTS = 24
+_ASR_ATTEMPTS = 3
 # ``languageBias`` takes these names; Hermes passes ISO 639-1 codes.
 _ASR_LANGUAGES = {
     "ar": "Arabic",
@@ -349,6 +383,26 @@ except ImportError:
         pass
 
 
+_IMAGE_OPTIONS = {
+    "output_format": ("png", "jpeg", "webp"),
+    "reasoning_strength": ("low", "high"),
+}
+
+
+def _image_options(kwargs: dict[str, Any]) -> dict[str, str]:
+    """The optional image fields set by the caller or under ``image_gen.muse-code``."""
+    cfg = _load_section_config("image_gen")
+    options = {}
+    for name, allowed in _IMAGE_OPTIONS.items():
+        value = str(kwargs.get(name) or cfg.get(name) or "").strip().lower()
+        value = "jpeg" if value == "jpg" else value
+        if value in allowed:
+            options[name] = value
+        elif value:
+            logger.warning("Ignoring image_gen.muse-code.%s: use one of %s", name, ", ".join(allowed))
+    return options
+
+
 class MuseCodeImageGenProvider(_ImageGenBase):
     """Meta Muse Image 2.0 / 1.0 backend using the Muse Code subscription credential."""
 
@@ -416,6 +470,7 @@ class MuseCodeImageGenProvider(_ImageGenBase):
 
         size = _ASPECT_SIZES.get(aspect, "1024x1024")
         modality = "image" if sources else "text"
+        options = _image_options(kwargs)
         try:
             if sources:
                 image_urls = [image_input_to_url(src) for src in sources]
@@ -428,6 +483,7 @@ class MuseCodeImageGenProvider(_ImageGenBase):
                         "images": [{"image_url": url} for url in image_urls],
                         "size": size,
                         "n": 1,
+                        **options,
                     },
                     api_key=api_key,
                     base_url=self._base_url,
@@ -442,6 +498,7 @@ class MuseCodeImageGenProvider(_ImageGenBase):
                         "prompt": clean_prompt,
                         "size": size,
                         "n": 1,
+                        **options,
                     },
                     api_key=api_key,
                     base_url=self._base_url,
@@ -464,7 +521,10 @@ class MuseCodeImageGenProvider(_ImageGenBase):
         url = first.get("url")
         try:
             if isinstance(b64, str) and b64:
-                image_ref = str(_save_b64_image(b64, prefix="muse-code", extension="webp"))
+                extension = {"jpeg": "jpg"}.get(output_format := options.get("output_format", "webp"))
+                image_ref = str(
+                    _save_b64_image(b64, prefix="muse-code", extension=extension or output_format)
+                )
             elif isinstance(url, str) and url:
                 image_ref = str(_save_url_image(url, prefix="muse-code"))
             else:
@@ -541,12 +601,29 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
             "supports_seed": False,
             "supports_upscale": False,
             "max_reference_images": _MAX_VIDEO_REFERENCE_IMAGES,
+            "max_reference_videos": MAX_CLIPS,
+            "max_reference_audios": MAX_AUDIOS,
             "accepts_local_image_paths": True,
+            "aspect_ratio_follows_input": True,
+            "video_input": {
+                "params": ["duration", "aspect_ratio"],
+                "aspect_ratios": list(_VIDEO_RATIOS),
+                "min_duration": 4,
+                "max_duration": 30,
+                "reference_keys": ["reference_image_urls"],
+                "note": "video_url: continue this clip from its last frame. Describe only what "
+                "happens next and call the clip 'the previous video'. The result is only the new "
+                "part. For a Muse video also pass source_request_id, so that nothing is uploaded.",
+            },
             "description_notes": [
                 "The video always has sound. Describe the sound you want, or ask for "
                 "'no speech' or 'no music'.",
                 "Call images @Image1, @Image2 and so on in the prompt: image_url first, then "
                 "reference_image_urls in order.",
+                "To edit a clip, pass it in reference_video_urls and state the change, such as "
+                "'Edit @Video1: make the jacket red. Keep everything else and the original audio.' "
+                "Clips are 4 to 30 seconds, 30 in all. Omit duration to keep the clip's length.",
+                "reference_audio_urls are @Audio1 and so on: a voice to speak with or music to use.",
             ],
         }
 
@@ -558,36 +635,27 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
         image_url: str | None = None,
         reference_image_urls: list[str] | None = None,
         duration: int | None = None,
-        aspect_ratio: str = _VID_DEFAULT_ASPECT,
+        aspect_ratio: str | None = None,
         resolution: str = _VID_DEFAULT_RESOLUTION,
         negative_prompt: str | None = None,
         audio: bool | None = None,
         seed: int | None = None,
+        reference_video_urls: list[str] | None = None,
+        reference_audio_urls: list[str] | None = None,
+        video_url: str | None = None,
+        source_request_id: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        del negative_prompt, audio, seed, kwargs
+        """Make a video; ``video_url`` or ``source_request_id`` names a clip to continue."""
+        del resolution, negative_prompt, audio, seed, kwargs
         clean_prompt = (prompt or "").strip()
         model_id = str(model or "").strip() or self.default_model()
-        if not clean_prompt:
-            return _vid_error_response(
-                error="prompt is required",
-                error_type="invalid_request",
-                provider=PROVIDER_NAME,
-                model=model_id,
-                aspect_ratio=aspect_ratio,
-            )
-        api_key, _ = resolve_api_key()
-        if not api_key:
-            return _vid_error_response(
-                error="Muse Code subscription key not configured. Run `hermes auth add muse-code`.",
-                error_type="missing_credentials",
-                provider=PROVIDER_NAME,
-                model=model_id,
-                prompt=clean_prompt,
-                aspect_ratio=aspect_ratio,
-            )
-
-        ratio = aspect_ratio if aspect_ratio in _VIDEO_RATIOS else "16:9"
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "prompt": clean_prompt,
+            "ratio": aspect_ratio if aspect_ratio in _VIDEO_RATIOS else "",
+            "resolution": _VIDEO_RESOLUTIONS[0],
+        }
 
         def fail(error: str, error_type: str, job_id: str = "") -> dict[str, Any]:
             result = _vid_error_response(
@@ -596,37 +664,36 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
                 provider=PROVIDER_NAME,
                 model=model_id,
                 prompt=clean_prompt,
-                aspect_ratio=ratio,
+                aspect_ratio=payload["ratio"] or _VID_DEFAULT_ASPECT,
             )
             if job_id:
                 result["job_id"] = job_id
             return result
 
-        video_id = ""
-        try:
-            dur = 4 if duration is None else max(4, min(30, int(duration)))
-            first_frame = image_url.strip() if isinstance(image_url, str) else ""
-            images = [first_frame] if first_frame else []
-            images += [r for r in _normalize_refs(reference_image_urls) or () if r not in images]
-            if len(images) > _MAX_VIDEO_REFERENCE_IMAGES:
-                return fail(
-                    f"Muse Video takes at most {_MAX_VIDEO_REFERENCE_IMAGES} images, "
-                    f"got {len(images)}",
-                    "invalid_request",
-                )
-            payload: dict[str, Any] = {
-                "model": model_id,
-                "prompt": clean_prompt,
-                "duration": dur,
-                "ratio": ratio,
-                "resolution": _VIDEO_RESOLUTIONS[0],
-            }
-            if images:
-                payload["reference_images"] = [{"image_url": image_input_to_url(i)} for i in images]
-            if first_frame and "@Image1" not in clean_prompt:
-                # The API has no first-frame field; the prompt says what each image is for.
-                payload["prompt"] = f"Open on @Image1. {clean_prompt}"
+        if not clean_prompt:
+            return fail("prompt is required", "invalid_request")
+        api_key, _ = resolve_api_key()
+        if not api_key:
+            return fail(
+                "Muse Code subscription key not configured. Run `hermes auth add muse-code`.",
+                "missing_credentials",
+            )
 
+        video_id = ""
+        uploads = ClipUploads(api_key, self._base_url)
+        try:
+            self._add_inputs(
+                payload,
+                uploads,
+                first_frame=image_url.strip() if isinstance(image_url, str) else "",
+                images=_normalize_refs(reference_image_urls) or [],
+                clips=_normalize_refs(reference_video_urls) or [],
+                audios=_normalize_refs(reference_audio_urls) or [],
+                source=str(video_url or "").strip(),
+                source_job=str(source_request_id or "").strip(),
+                duration=duration,
+                api_key=api_key,
+            )
             try:
                 job = api_json(
                     "POST",
@@ -648,17 +715,24 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
             if not video_id:
                 return fail("Meta video response missing job id", "api_error")
             job = self._wait(video_id, job, api_key)
+            uploads.delete()
             if not job_succeeded(job):
                 return fail(job_failure_text(job), "job_failed", video_id)
+            clip_job = "previous_video" in payload or "reference_videos" in payload
             return _vid_success_response(
                 video=self._save(video_id, api_key),
                 model=model_id,
                 prompt=clean_prompt,
-                modality="image" if images else "text",
-                aspect_ratio=ratio,
-                duration=dur,
+                modality="video" if clip_job else "image" if "reference_images" in payload else "text",
+                aspect_ratio=payload["ratio"],
+                duration=payload["duration"],
                 provider=PROVIDER_NAME,
-                extra={"job_id": video_id, "resolution": _VIDEO_RESOLUTIONS[0]},
+                # Hermes passes ``request_id`` back as source_request_id to continue this video.
+                extra={
+                    "job_id": video_id,
+                    "request_id": video_id,
+                    "resolution": _VIDEO_RESOLUTIONS[0],
+                },
             )
         except MediaJobError as exc:
             return fail(
@@ -668,20 +742,146 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
                 exc.error_type or "download_failed",
                 video_id,
             )
+        except ValueError as exc:
+            uploads.delete()
+            return fail(f"Muse video generation failed: {exc}", "invalid_request", video_id)
         except Exception as exc:
+            if not video_id:
+                uploads.delete()
             err_type = "api_error" if isinstance(exc, MetaApiError) else "provider_error"
             return fail(f"Muse video generation failed: {exc}", err_type, video_id)
+
+    def _add_inputs(
+        self,
+        payload: dict[str, Any],
+        uploads: ClipUploads,
+        *,
+        first_frame: str,
+        images: list[str],
+        clips: list[str],
+        audios: list[str],
+        source: str,
+        source_job: str,
+        duration: Any,
+        api_key: str,
+    ) -> None:
+        """Add the media, the aspect ratio and the duration to a video request.
+
+        Everything is checked before the first upload, and nothing here starts a job.
+        """
+        if first_frame:
+            images = [first_frame, *(i for i in images if i != first_frame)]
+        if len(images) > _MAX_VIDEO_REFERENCE_IMAGES:
+            raise ValueError(
+                f"Muse Video takes at most {_MAX_VIDEO_REFERENCE_IMAGES} images, got {len(images)}"
+            )
+        if len(clips) > MAX_CLIPS:
+            raise ValueError(f"Muse Video takes at most {MAX_CLIPS} clips, got {len(clips)}")
+        if any(c.lower().startswith(("http://", "data:")) for c in [*clips, source]):
+            raise ValueError("clips must be https:// URLs or local files")
+
+        image_urls = [image_input_to_url(i) for i in images]
+        local = {c: probe_clip(c) for c in clips if not c.lower().startswith("https://")}
+        if sum(clip.secs for clip in local.values()) > MAX_CLIP_SECS:
+            raise ValueError(f"reference clips may be {MAX_CLIP_SECS:g} seconds in all; trim them first")
+        source_is_local = bool(source) and not source.lower().startswith("https://")
+        source_clip = probe_clip(source) if source_is_local and not source_job else None
+
+        if not payload["ratio"]:
+            ratio = self._job_ratio(source_job, api_key) if source_job else ""
+            shaped = source_clip or next(iter(local.values()), None)
+            if not ratio and source_job and source_is_local:
+                # Only a hint: the job id is what Meta gets, so an unreadable copy is no error.
+                with contextlib.suppress(OSError, ValueError, RuntimeError):
+                    shaped = probe_clip(source)
+            if not ratio and shaped:
+                ratio = nearest_ratio(shaped.width, shaped.height)
+            if not ratio and first_frame:
+                ratio = image_ratio(image_urls[0]) or ""
+            payload["ratio"] = ratio or _VID_DEFAULT_ASPECT
+        if duration is None and len(clips) == 1 and local and not (source or source_job):
+            duration = round(local[clips[0]].secs)
+        payload["duration"] = 4 if duration is None else max(4, min(30, int(duration)))
+
+        if image_urls:
+            payload["reference_images"] = [{"image_url": url} for url in image_urls]
+        with tempfile.TemporaryDirectory(prefix="muse-video-") as tmp:
+            folder = Path(tmp)
+            if audios:
+                payload["reference_audios"] = audio_references(audios, folder)
+            fitted = {
+                name: fit_clip(clip, payload["ratio"], folder / f"clip-{index}.mp4")
+                for index, (name, clip) in enumerate(local.items())
+            }
+            if source_clip:
+                fitted[source] = fit_clip(source_clip, payload["ratio"], folder / "source.mp4")
+            if clips:
+                payload["reference_videos"] = [
+                    uploads.add(fitted[c]) if c in fitted else {"video_url": c} for c in clips
+                ]
+            if source_job:
+                payload["previous_video"] = {"video_id": source_job}
+            elif source:
+                payload["previous_video"] = (
+                    uploads.add(fitted[source]) if source_clip else {"video_url": source}
+                )
+
+        prompt = payload["prompt"]
+        if "previous_video" in payload:
+            if not re.search(r"\b(continue|previous video)\b", prompt, re.IGNORECASE):
+                payload["prompt"] = f"Continue the previous video. {prompt}"
+        elif first_frame and "@Image1" not in prompt:
+            # The API has no first-frame field; the prompt says what each image is for.
+            payload["prompt"] = f"Open on @Image1. {prompt}"
+
+    def _job_ratio(self, job_id: str, api_key: str) -> str:
+        """The aspect ratio of an earlier video, which its continuation has to share."""
+        try:
+            job = api_json(
+                "GET", self._job_path(job_id), api_key=api_key, base_url=self._base_url, timeout=30.0
+            )
+        except MetaApiError:
+            return ""
+        ratio = str(job.get("ratio") or "")
+        return ratio if ratio in _VIDEO_RATIOS else ""
+
+    @staticmethod
+    def _job_path(job_id: str) -> str:
+        return f"/videos/{urllib.parse.quote(job_id, safe='')}"
+
+    def recent_jobs(self, limit: int = 10) -> list[dict[str, Any]]:
+        """The subscription's latest video jobs, newest first."""
+        reply = api_json(
+            "GET",
+            f"/videos?limit={max(1, min(int(limit), 50))}",
+            api_key=self._require_key(),
+            base_url=self._base_url,
+            timeout=30.0,
+        )
+        jobs = []
+        for job in reply.get("data") or ():
+            if isinstance(job, dict) and job.get("id"):
+                shown = {k: job[k] for k in _VIDEO_JOB_FIELDS if job.get(k) is not None}
+                if isinstance(shown.get("prompt"), str):
+                    shown["prompt"] = shown["prompt"][:200]
+                jobs.append({"job_id": str(job["id"]), **shown})
+        return jobs
+
+    @staticmethod
+    def _require_key() -> str:
+        api_key, _ = resolve_api_key()
+        if not api_key:
+            raise ValueError(
+                "Muse Code subscription key not configured. Run `hermes auth add muse-code`."
+            )
+        return api_key
 
     def fetch_job(self, job_id: str) -> str:
         """Wait for a job that was already submitted and return the path of its video."""
         video_id = str(job_id or "").strip()
         if not video_id:
             raise ValueError("job id is required")
-        api_key, _ = resolve_api_key()
-        if not api_key:
-            raise ValueError(
-                "Muse Code subscription key not configured. Run `hermes auth add muse-code`."
-            )
+        api_key = self._require_key()
         job = self._wait(video_id, {}, api_key)
         if not job_succeeded(job):
             raise MetaApiError(job_failure_text(job))
@@ -689,7 +889,7 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
 
     def _wait(self, video_id: str, job: dict[str, Any], api_key: str) -> dict[str, Any]:
         return poll_job(
-            f"/videos/{urllib.parse.quote(video_id, safe='')}",
+            self._job_path(video_id),
             job,
             api_key=api_key,
             base_url=self._base_url,
@@ -699,7 +899,7 @@ class MuseCodeVideoGenProvider(_VideoGenBase):
 
     def _save(self, video_id: str, api_key: str) -> str:
         raw = download_with_retry(
-            f"/videos/{urllib.parse.quote(video_id, safe='')}/content",
+            f"{self._job_path(video_id)}/content",
             api_key=api_key,
             base_url=self._base_url,
             backoff_s=self._download_backoff_s,
@@ -730,6 +930,78 @@ def _wav_secs(raw: bytes) -> float:
         return 0.0
 
 
+def _quietest_frame(pcm: bytes, start: int, end: int, rate: int) -> int:
+    """The middle of the quietest 0.2 seconds between two frames of mono 16-bit audio."""
+    samples = array("h", pcm[2 * start : 2 * end])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    span = rate // 5
+    # Every eighth sample is plenty to tell speech from a pause.
+    spans = range(0, max(1, len(samples) - span + 1), span)
+    quiet = min(spans, key=lambda i: sum(map(abs, samples[i : i + span : 8])))
+    return start + quiet + span // 2
+
+
+def _split_wav(raw: bytes) -> list[tuple[int, bytes]]:
+    """Cut a mono 16-bit WAV into parts Meta takes, each with its start in milliseconds."""
+    if _wav_secs(raw) <= _MAX_ASR_SECS:
+        return [(0, raw)]
+    with wave.open(io.BytesIO(raw), "rb") as wav:
+        rate, frames = wav.getframerate(), wav.getnframes()
+        pcm = wav.readframes(frames)
+    if frames > rate * (_MAX_ASR_SECS - _ASR_CUT_WINDOW_SECS) * _MAX_ASR_PARTS:
+        hours = (_MAX_ASR_SECS - _ASR_CUT_WINDOW_SECS) * _MAX_ASR_PARTS / 3600
+        raise ValueError(f"the recording is longer than {hours:.1f} hours; split it first")
+    parts, start = [], 0
+    while start < frames:
+        end = start + rate * _MAX_ASR_SECS
+        if end < frames:
+            end = _quietest_frame(pcm, end - rate * _ASR_CUT_WINDOW_SECS, end, rate)
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(pcm[2 * start : 2 * end])
+        parts.append((start * 1000 // rate, out.getvalue()))
+        start = end
+    return parts
+
+
+def _keywords(*values: Any) -> list[str]:
+    """Names and terms to listen for, from lists or comma-separated text."""
+    words: list[str] = []
+    for value in values:
+        items = value if isinstance(value, (list, tuple)) else re.split(r"[,\n]", str(value or ""))
+        for item in items:
+            word = str(item or "").strip()
+            # A long item is a sentence (``stt.prompt`` allows them), not a term.
+            if word and len(word) <= 60 and word not in words:
+                words.append(word)
+    return words
+
+
+def _speaker_transcript(turns: Any) -> str:
+    """Write the turns as ``A: ...`` lines, one per change of speaker."""
+    lines: list[list[str]] = []
+    for turn in turns if isinstance(turns, list) else ():
+        text = str(turn.get("transcript") or "").strip() if isinstance(turn, dict) else ""
+        if not text:
+            continue
+        speaker = str(turn.get("speaker") or "?")
+        if lines and lines[-1][0] == speaker:
+            lines[-1][1] += f" {text}"
+        else:
+            lines.append([speaker, text])
+    return "\n".join(f"{speaker}: {text}" for speaker, text in lines)
+
+
+def _clock(ms: int) -> str:
+    minutes, secs = divmod(ms // 1000, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
 def _language_names(value: Any) -> list[str]:
     """Turn ISO codes or language names into the names ``languageBias`` takes.
 
@@ -751,6 +1023,7 @@ class MuseCodeTranscriptionProvider(_TranscriptionBase):
     """Meta Muse Voice Transcribe 1.0 backend (POST /v1/asr/transcribe)."""
 
     _base_url = DEFAULT_BASE_URL
+    _retry_backoff_s = 2.0
 
     @property
     def name(self) -> str:
@@ -793,6 +1066,34 @@ class MuseCodeTranscriptionProvider(_TranscriptionBase):
                 raise RuntimeError("ffmpeg could not read this file as audio")
             return out.read_bytes(), "WAV"
 
+    def _send_part(
+        self, audio: bytes, req_meta: dict[str, Any], api_key: str, where: str
+    ) -> dict[str, Any]:
+        """Transcribe one part, trying again after a transient error."""
+        wav = req_meta["audioEncoding"] == "WAV"
+        for attempt in range(1, _ASR_ATTEMPTS + 1):
+            try:
+                return api_multipart(
+                    "/asr/transcribe",
+                    [
+                        ("request", None, "application/json", json.dumps(req_meta)),
+                        (
+                            "audio",
+                            "audio.wav" if wav else "audio.ogg",
+                            "audio/wav" if wav else "audio/ogg",
+                            audio,
+                        ),
+                    ],
+                    api_key=api_key,
+                    base_url=self._base_url,
+                    timeout=120.0,
+                )
+            except MetaApiError as exc:
+                if not exc.transient or attempt == _ASR_ATTEMPTS:
+                    raise RuntimeError(f"{where}{exc.message}") from None
+                time.sleep(max(exc.retry_after, self._retry_backoff_s * attempt))
+        raise AssertionError("unreachable")
+
     def transcribe(
         self,
         file_path: str,
@@ -823,8 +1124,9 @@ class MuseCodeTranscriptionProvider(_TranscriptionBase):
         try:
             guard_local_read(src)
             audio_bytes, encoding = self._prepare_audio(src)
-            if len(audio_bytes) > _MAX_ASR_BYTES or _wav_secs(audio_bytes) > _MAX_ASR_SECS:
-                raise ValueError("the recording is longer than the 10 minutes Muse ASR takes")
+            parts = _split_wav(audio_bytes) if encoding == "WAV" else [(0, audio_bytes)]
+            if any(len(part) > _MAX_ASR_BYTES for _, part in parts):
+                raise ValueError("the recording is over the 32 MB Muse ASR takes")
             req_meta: dict[str, Any] = {
                 "model": model_id,
                 "audioEncoding": encoding,
@@ -834,32 +1136,40 @@ class MuseCodeTranscriptionProvider(_TranscriptionBase):
             )
             if languages:
                 req_meta["languageBias"] = languages
+            keywords = _keywords(cfg.get("keywords"), extra.get("prompt"))
+            if keywords:
+                req_meta["keywords"] = keywords
             if raw_mode in _ALLOWED_STT_MODES:
                 req_meta["mode"] = raw_mode
-            resp = api_multipart(
-                "/asr/transcribe",
-                [
-                    ("request", None, "application/json", json.dumps(req_meta)),
-                    (
-                        "audio",
-                        "audio.wav" if encoding == "WAV" else "audio.ogg",
-                        "audio/wav" if encoding == "WAV" else "audio/ogg",
-                        audio_bytes,
-                    ),
-                ],
-                api_key=api_key,
-                base_url=self._base_url,
-                timeout=120.0,
-            )
+
+            texts: list[str] = []
+            turns: list[Any] = []
+            duration_ms = 0
+            for number, (start_ms, part) in enumerate(parts, 1):
+                where = f"part {number} of {len(parts)}: " if len(parts) > 1 else ""
+                resp = self._send_part(part, req_meta, api_key, where)
+                text = str(resp.get("transcript") or "")
+                if raw_mode == "DIARIZATION":
+                    text = _speaker_transcript(resp.get("turns")) or text
+                    if number > 1:
+                        # Each part is labelled on its own, so "A" may be someone else now.
+                        text = f"[{_clock(start_ms)}, speaker letters start again]\n{text}"
+                texts.append(text)
+                for turn in resp.get("turns") or ():
+                    if isinstance(turn, dict) and start_ms:
+                        times = {k: turn[k] + start_ms for k in ("startMs", "endMs") if k in turn}
+                        turn = {**turn, **times, "part": number}
+                    turns.append(turn)
+                duration_ms += int(resp.get("audioDurationMs") or 0)
             result: dict[str, Any] = {
                 "success": True,
-                "transcript": str(resp.get("transcript") or ""),
+                "transcript": "\n".join(text for text in texts if text),
                 "provider": PROVIDER_NAME,
             }
-            if "turns" in resp:
-                result["turns"] = resp["turns"]
-            if "audioDurationMs" in resp:
-                result["audio_duration_ms"] = resp["audioDurationMs"]
+            if turns:
+                result["turns"] = turns
+            if duration_ms:
+                result["audio_duration_ms"] = duration_ms
             return result
         except Exception as exc:
             return {

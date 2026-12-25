@@ -5,7 +5,9 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import types
@@ -98,6 +100,7 @@ class _FakeMetaServer:
 
             do_GET = _dispatch
             do_POST = _dispatch
+            do_DELETE = _dispatch
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
@@ -535,8 +538,12 @@ class _ScriptedApi:
 
     def _respond(self, record, handler):
         path = record["path"].removeprefix("/v1/")
+        if record["method"] == "DELETE":
+            return _send_json(handler, {"deleted": True})
         if record["method"] == "POST":
-            key = "submit"
+            key = "upload" if path == "files" else "submit"
+        elif path.startswith("videos?"):
+            key = "jobs"
         else:
             key = "content" if path.endswith("/content") else "status"
         script = self.scripts[key]
@@ -757,7 +764,6 @@ def test_lost_video_can_be_fetched_by_its_job_id(
     fetched = json.loads(tools.handle_video_fetch({"job_id": "vid_1"}))
     assert Path(fetched["video"]).read_bytes() == b"mp4"
     assert later.sent() == []
-    assert json.loads(tools.handle_video_fetch({}))["success"] is False
 
 
 def test_failed_video_reports_metas_advice(tmp_path, monkeypatch, scripted):
@@ -834,10 +840,6 @@ def test_transcription_converts_to_the_documented_format(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(providers.shutil, "which", lambda name: None)
     assert "install ffmpeg" in stt.transcribe(str(tmp_path / "cd.wav"))["error"]
-    before = len(api.sent())
-    long_clip = stt.transcribe(str(_write_wav(tmp_path / "long.wav", secs=601)))
-    assert "10 minutes" in long_clip["error"]
-    assert len(api.sent()) == before
 
 
 def test_transcription_passes_the_language(tmp_path, monkeypatch, scripted):
@@ -857,3 +859,305 @@ def test_transcription_passes_the_language(tmp_path, monkeypatch, scripted):
     assert b'"languageBias": ["Korean"]' in api.sent()[0]["body"]
     stt.transcribe(wav)
     assert b"languageBias" not in api.sent()[1]["body"]
+
+
+# --- Source clips, reference audio, long recordings and image options ---------------------
+
+
+def _fake_clips(monkeypatch, providers, **sizes):
+    """Stand in for ffprobe and ffmpeg: ``name=(width, height, secs)`` describes each clip."""
+    module = sys.modules[providers.fit_clip.__module__]
+
+    def probe(value):
+        path = Path(value)
+        width, height, secs = sizes[path.stem]
+        return module.Clip(path, width, height, secs, ready=True)
+
+    def convert(command, failure):
+        Path(command[-1]).write_bytes(b"converted:" + Path(command[command.index("-i") + 1]).read_bytes())
+        return b""
+
+    monkeypatch.setattr(providers, "probe_clip", probe)
+    monkeypatch.setattr(module, "_run", convert)
+    monkeypatch.setattr(module.shutil, "which", lambda name: f"/usr/bin/{name}")
+    return module
+
+
+def _clip_file(path):
+    path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + path.stem.encode())
+    return str(path)
+
+
+def _uploads(api):
+    return [r for r in api.sent() if r["path"] == "/v1/files"]
+
+
+def _job_request(api):
+    return json.loads(next(r for r in api.sent() if r["path"] == "/v1/videos")["body"])
+
+
+def test_clip_is_edited_at_its_own_shape_and_length(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_edit")
+    api = scripted(upload=[{"id": "file_1"}], submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    vid = _video_provider(providers, api)
+    _fake_clips(monkeypatch, providers, phone=(1080, 1920, 12.4))
+
+    edit = vid.generate(
+        "Edit @Video1: make it snow", reference_video_urls=[_clip_file(tmp_path / "phone.mp4")]
+    )
+    assert edit["success"] is True, edit
+    assert (edit["modality"], edit["aspect_ratio"], edit["duration"]) == ("video", "9:16", 12)
+    assert edit["request_id"] == edit["job_id"] == "vid_1"
+    sent = _job_request(api)
+    assert sent["reference_videos"] == [{"file_id": "file_1"}]
+    assert (sent["ratio"], sent["duration"]) == ("9:16", 12)
+    assert sent["prompt"] == "Edit @Video1: make it snow"
+
+    upload = _uploads(api)[0]
+    assert b"converted:" in upload["body"] and b"user_data" in upload["body"]
+    assert b"expires_after[seconds]" in upload["body"] and b"phone" not in upload["body"].split(b"ftyp")[0]
+    assert upload["headers"]["x-tbh-contributor-mode"] == "0"
+    assert [r["path"] for r in api.sent("DELETE")] == ["/v1/files/file_1"]
+
+
+def test_clip_is_continued_from_a_file_a_url_or_an_earlier_job(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_continue")
+    _fake_clips(monkeypatch, providers, wide=(1280, 720, 8.0))
+    clip = _clip_file(tmp_path / "wide.mp4")
+    wide = {**DONE, "ratio": "21:9"}
+    for given, expected, ratio, uploads in (
+        ({"video_url": clip}, {"file_id": "file_1"}, "16:9", 1),
+        ({"video_url": "https://x.example/a.mp4"}, {"video_url": "https://x.example/a.mp4"}, "16:9", 0),
+        ({"video_url": clip, "source_request_id": "vid_0"}, {"video_id": "vid_0"}, "21:9", 0),
+        (
+            {"video_url": clip, "source_request_id": "vid_0", "aspect_ratio": "1:1"},
+            {"video_id": "vid_0"},
+            "1:1",
+            0,
+        ),
+    ):
+        api = scripted(upload=[{"id": "file_1"}], submit=[QUEUED], status=[wide], content=[b"mp4"])
+        result = _video_provider(providers, api).generate("She waves", **given)
+        assert result["success"] is True, result
+        sent = _job_request(api)
+        assert sent["previous_video"] == expected
+        assert sent["ratio"] == ratio
+        assert sent["prompt"] == "Continue the previous video. She waves"
+        assert len(_uploads(api)) == uploads
+    # Without a ratio in Meta's reply, the local copy of the earlier video tells its shape.
+    _fake_clips(monkeypatch, providers, tall=(720, 1280, 8.0), wide=(1280, 720, 8.0))
+    api = scripted(submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    tall = _clip_file(tmp_path / "tall.mp4")
+    _video_provider(providers, api).generate("Go on", video_url=tall, source_request_id="vid_0")
+    assert _job_request(api)["ratio"] == "9:16"
+    api = scripted(submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    monkeypatch.setattr(providers, "probe_clip", lambda value: int("not a clip"))
+    _video_provider(providers, api).generate("Go on", video_url=tall, source_request_id="vid_0")
+    assert _job_request(api)["ratio"] == "16:9"
+    _fake_clips(monkeypatch, providers, wide=(1280, 720, 8.0))
+    # A clip that already fits is sent as it is.
+    api = scripted(upload=[{"id": "file_1"}], submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    _video_provider(providers, api).generate("Continue: she waves", video_url=clip)
+    assert b"converted:" not in _uploads(api)[0]["body"]
+    assert _job_request(api)["prompt"] == "Continue: she waves"
+
+
+def test_bad_clips_are_refused_before_anything_is_sent(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_refuse")
+    api = scripted(submit=[QUEUED])
+    vid = _video_provider(providers, api)
+    secret = tmp_path / "id_rsa"
+    secret.write_text("-----BEGIN OPENSSH PRIVATE KEY-----")
+    clip = _clip_file(tmp_path / "a.mp4")
+    for given, message in (
+        ({"video_url": str(secret)}, "not a video file"),
+        ({"reference_video_urls": [str(secret)]}, "not a video file"),
+        ({"reference_video_urls": [str(tmp_path / "none.mp4")]}, "not found"),
+        ({"reference_video_urls": ["http://x.example/a.mp4"]}, "https://"),
+        ({"reference_video_urls": [f"https://x.example/{i}.mp4" for i in range(6)]}, "at most 5"),
+        ({"reference_audio_urls": [f"https://x.example/{i}.mp3" for i in range(6)]}, "at most 5"),
+    ):
+        result = vid.generate("orbit", **given)
+        assert result["error_type"] == "invalid_request", result
+        assert message in result["error"]
+    monkeypatch.setattr(sys.modules[providers.fit_clip.__module__].shutil, "which", lambda name: None)
+    assert "install ffmpeg" in vid.generate("orbit", video_url=clip)["error"]
+    _fake_clips(monkeypatch, providers, a=(1280, 720, 20.0), b=(1280, 720, 20.0))
+    long = vid.generate("orbit", reference_video_urls=[clip, _clip_file(tmp_path / "b.mp4")])
+    assert "30 seconds in all" in long["error"]
+    assert api.requests == []
+
+
+def test_uploads_are_deleted_when_the_job_is_refused(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_cleanup")
+    _fake_clips(monkeypatch, providers, a=(1280, 720, 8.0))
+    api = scripted(upload=[{"id": "file_1"}], submit=[400])
+    result = _video_provider(providers, api).generate(
+        "orbit", video_url=_clip_file(tmp_path / "a.mp4")
+    )
+    assert result["error_type"] == "api_error"
+    assert len(api.sent("DELETE")) == 1
+
+
+def test_reference_audio_is_sent_as_wav_or_mp3(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_audio")
+    api = scripted(submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    vid = _video_provider(providers, api)
+    _fake_clips(monkeypatch, providers)
+    (tmp_path / "song.mp3").write_bytes(b"ID3song")
+    (tmp_path / "memo.m4a").write_bytes(b"\x00\x00\x00\x18ftypM4A ")
+    files = [_write_wav(tmp_path / "voice.wav"), tmp_path / "song.mp3", tmp_path / "memo.m4a"]
+    result = vid.generate(
+        "She speaks with @Audio1",
+        reference_audio_urls=[*map(str, files), "https://x.example/a.mp3"],
+    )
+    assert result["success"] is True, result
+    urls = [a["audio_url"] for a in _job_request(api)["reference_audios"]]
+    assert [u.split(";")[0] for u in urls[:3]] == ["data:audio/wav", "data:audio/mpeg", "data:audio/wav"]
+    assert base64.b64decode(urls[2].split(",")[1]).startswith(b"converted:")
+    assert urls[3] == "https://x.example/a.mp3"
+
+
+def test_start_image_sets_the_aspect_ratio(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_ratio")
+    size = sys.modules[providers.fit_clip.__module__].image_size
+    exif = b"Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00"
+    frame = b"\xff\xc0\x00\x11\x08\x0b\xd0\x0f\xc0\x03" + b"\x00" * 9
+    webp = b"RIFF\x00\x00\x00\x00WEBP"
+    assert size(b"\xff\xd8" + frame) == (4032, 3024)
+    turned = b"\xff\xd8\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + frame
+    assert size(turned) == (3024, 4032)
+    assert size(b"GIF89a\x40\x01\xf0\x00") == (320, 240)
+    assert size(webp + b"VP8X" + b"\x00" * 8 + b"\x7f\x07\x00\x37\x04\x00") == (1920, 1080)
+    assert size(webp + b"VP8L" + b"\x00" * 4 + b"\x2f" + (639 | 479 << 14).to_bytes(4, "little")) == (640, 480)
+    assert size(webp + b"VP8 " + b"\x00" * 10 + b"\x80\x02\xe0\x01") == (640, 480)
+    assert size(b"\xff\xd8\xff") is None
+    assert size(b"plain text") is None
+
+    api = scripted(submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    vid = _video_provider(providers, api)
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(turned)
+    assert vid.generate("orbit", image_url=str(photo))["aspect_ratio"] == "3:4"
+    assert vid.generate("orbit", image_url=str(photo), aspect_ratio="1:1")["aspect_ratio"] == "1:1"
+    assert vid.generate("orbit", image_url="https://x.example/a.png")["aspect_ratio"] == "16:9"
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs ffmpeg")
+def test_ffmpeg_makes_a_clip_meta_takes(tmp_path, monkeypatch):
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_ffmpeg")
+    module = sys.modules[providers.fit_clip.__module__]
+    source = tmp_path / "in.mkv"
+    command = ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=180x320:r=30:d=31"]
+    command += ["-f", "lavfi", "-i", "sine=d=31", "-c:v", "libx264", "-preset", "ultrafast", str(source)]
+    subprocess.run(command, check=True, timeout=60)
+    clip = module.probe_clip(str(source))
+    assert (clip.width, clip.height, clip.ready) == (180, 320, False)
+    fitted = module.probe_clip(str(module.fit_clip(clip, "9:16", tmp_path / "out.mp4")))
+    assert (fitted.width, fitted.height, fitted.ready) == (720, 1280, True)
+    assert fitted.secs == pytest.approx(30, abs=0.1)
+    if fitted.secs <= module.MAX_CLIP_SECS:
+        assert module.fit_clip(fitted, "9:16", tmp_path / "again.mp4") == fitted.path
+
+    turned = tmp_path / "turned.mp4"
+    command = ["ffmpeg", "-y", "-v", "error", "-display_rotation", "90", "-i", str(fitted.path)]
+    if subprocess.run([*command, "-c", "copy", str(turned)], timeout=60).returncode == 0:
+        assert module.probe_clip(str(turned))[1:3] == (1280, 720)
+        assert module.probe_clip(str(turned)).ready is False
+
+
+def test_recent_video_jobs_are_listed(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, _, tools = _load_media_pkg(monkeypatch, "_test_media_vid_list")
+    job = {"id": "vid_9", "object": "video", "status": "completed", "prompt": "x" * 300, "secret": 1}
+    api = scripted(jobs=[{"data": [job, "junk", {}], "has_more": False}])
+    monkeypatch.setattr(tools, "_BASE_URL", api.base_url)
+    listed = json.loads(tools.handle_video_fetch({}))
+    assert listed == {
+        "success": True,
+        "jobs": [{"job_id": "vid_9", "status": "completed", "prompt": "x" * 200}],
+    }
+
+
+def test_long_recording_is_cut_at_a_pause(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_stt_long")
+    rate, loud = 16000, b"\x00\x20"
+    path = tmp_path / "long.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        # Speech with one second of silence from 9:50 to 9:51.
+        wav.writeframes(loud * rate * 590 + b"\x00\x00" * rate + loud * rate * 30)
+    answers = [
+        {"transcript": "one", "audioDurationMs": 590500, "turns": [{"startMs": 0, "endMs": 5}]},
+        503,
+        {"transcript": "two", "audioDurationMs": 30500, "turns": [{"startMs": 0, "endMs": 5}]},
+    ]
+    api = scripted(submit=answers)
+    stt = providers.MuseCodeTranscriptionProvider()
+    stt._base_url = api.base_url
+    stt._retry_backoff_s = 0.01
+    result = stt.transcribe(str(path))
+    assert result["success"] is True, result
+    assert result["transcript"] == "one\ntwo"
+    assert result["audio_duration_ms"] == 621000
+    assert result["turns"][1]["part"] == 2
+    assert 590_000 <= result["turns"][1]["startMs"] < 591_000
+    assert len(api.sent()) == 3
+
+    api = scripted(submit=[{"transcript": "one"}, 400])
+    stt._base_url = api.base_url
+    failed = stt.transcribe(str(path))
+    assert failed["success"] is False
+    assert "part 2 of 2: upstream 400" in failed["error"]
+
+    monkeypatch.setattr(providers, "_MAX_ASR_PARTS", 1)
+    assert "split it first" in stt.transcribe(str(path))["error"]
+
+
+def test_transcription_names_speakers_and_passes_keywords(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_stt_speakers")
+    turns = [
+        {"speaker": "A", "transcript": "Hello."},
+        {"speaker": "A", "transcript": "How are you?"},
+        {"speaker": "B", "transcript": "Fine."},
+        {"speaker": "B", "transcript": " "},
+    ]
+    api = scripted(submit=[{"transcript": "Hello. How are you? Fine.", "turns": turns}])
+    stt = providers.MuseCodeTranscriptionProvider()
+    stt._base_url = api.base_url
+    config = {"muse-code": {"mode": "diarization", "keywords": ["Acme Mobile", "eSIM"]}}
+    monkeypatch.setattr(providers, "_load_top_config", lambda section: config)
+    wav = str(_tiny_wav_file(tmp_path / "a.wav"))
+    result = stt.transcribe(wav, prompt="5G, eSIM, " + "a sentence that is far too long to be a term " * 2)
+    assert result["transcript"] == "A: Hello. How are you?\nB: Fine."
+    body = api.sent()[0]["body"]
+    assert b'"keywords": ["Acme Mobile", "eSIM", "5G"]' in body
+    assert b'"mode": "DIARIZATION"' in body
+
+
+def test_image_format_and_reasoning_come_from_the_config(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_img_options")
+    api = scripted(submit=[{"data": [{"b64_json": base64.b64encode(b"img").decode()}]}])
+    img = providers.MuseCodeImageGenProvider()
+    img._base_url = api.base_url
+    config = {"muse-code": {"output_format": "JPG", "reasoning_strength": "low"}}
+    monkeypatch.setattr(providers, "_load_top_config", lambda section: config)
+    assert img.generate("a cat")["image"].endswith(".jpg")
+    assert img.generate("a cat", image_url=str(_tiny_png_file(tmp_path / "a.png")))["success"] is True
+    for request in api.sent():
+        sent = json.loads(request["body"])
+        assert (sent["output_format"], sent["reasoning_strength"]) == ("jpeg", "low")
+    config["muse-code"] = {"output_format": "bmp"}
+    assert img.generate("a cat")["image"].endswith(".webp")
+    assert "output_format" not in json.loads(api.sent()[-1]["body"])
