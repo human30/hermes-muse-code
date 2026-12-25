@@ -9,4 +9,5 @@ requires_hermes: ">=0.23.6"
 provides_tools:
   - muse_assetgen_3d
   - muse_sam_segment
+  - muse_video_fetch
   - muse_realtime_voice_probe

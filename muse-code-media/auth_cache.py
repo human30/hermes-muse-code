@@ -13,6 +13,7 @@ import logging
 import os
 import stat
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,19 +28,22 @@ CREDENTIALS_FILENAME = "muse-code-sub.json"
 DEFAULT_BASE_URL = "https://api.meta.ai/v1"
 DEFAULT_WS_ORIGIN = "wss://api.meta.ai/v1"
 API_VERSION = "1.0.0"
+# Subscription keys default to Contributor mode, where Meta may train on what is sent.
+# "0" opts a request out; the chat adapter sends the same value for standard models.
+CONSENT_HEADER = "X-Tbh-Contributor-Mode"
+CONSENT_OPT_OUT = "0"
 USER_AGENT = "hermes-muse-code"
 _MAX_CACHE_BYTES = 64 * 1024
 _MAX_JSON_RESPONSE_BYTES = 32 * 1024 * 1024
 _MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024
 _MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 
-_IMAGE_EXT_MIME = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-}
+_TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+_MAX_RETRY_WAIT_SECS = 30.0
+_DOWNLOAD_ATTEMPTS = 4
+_RETRY_BACKOFF_SECS = 2.0
+_JOB_DONE = frozenset({"completed", "succeeded"})
+_JOB_TERMINAL = _JOB_DONE | {"failed", "error", "cancelled", "canceled"}
 
 
 class MetaApiError(RuntimeError):
@@ -52,12 +56,20 @@ class MetaApiError(RuntimeError):
         status: int = 0,
         code: str | None = None,
         error_type: str | None = None,
+        transient: bool = False,
+        retry_after: float = 0.0,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status = status
         self.code = code
         self.error_type = error_type
+        self.transient = transient or status in _TRANSIENT_STATUSES
+        self.retry_after = retry_after
+
+
+class MediaJobError(MetaApiError):
+    """An accepted video or 3D job whose result could not be fetched yet."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -269,7 +281,28 @@ def generated_cache_dir(subdir: str) -> Path:
     return target
 
 
-def _infer_image_mime(raw: bytes, path: Path) -> str:
+def guard_local_read(path: Path) -> None:
+    """Refuse files that Hermes itself refuses to read (credentials, ``.env``)."""
+    try:
+        from agent.file_safety import raise_if_read_blocked
+    except ImportError:
+        return
+    raise_if_read_blocked(str(path))
+
+
+def guard_local_write(path: Path) -> None:
+    """Refuse destinations that Hermes protects (credentials, system files)."""
+    try:
+        from agent.file_safety import get_write_denied_error, is_write_denied
+    except ImportError:
+        return
+    denied = get_write_denied_error(str(path))
+    if denied or is_write_denied(str(path)):
+        raise ValueError(denied or f"refusing to write a protected file: {path}")
+
+
+def _sniff_image_mime(raw: bytes) -> str:
+    """Return the MIME type of image bytes, or ``""`` when they are not a supported image."""
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
     if raw.startswith(b"\xff\xd8\xff"):
@@ -278,7 +311,7 @@ def _infer_image_mime(raw: bytes, path: Path) -> str:
         return "image/webp"
     if raw.startswith((b"GIF87a", b"GIF89a")):
         return "image/gif"
-    return _IMAGE_EXT_MIME.get(path.suffix.lower(), "image/png")
+    return ""
 
 
 def image_input_to_url(value: str, *, max_bytes: int = _MAX_IMAGE_INPUT_BYTES) -> str:
@@ -297,6 +330,7 @@ def image_input_to_url(value: str, *, max_bytes: int = _MAX_IMAGE_INPUT_BYTES) -
     if lower.startswith("http://"):
         raise ValueError("remote image URLs must use https://")
     path = Path(text).expanduser()
+    guard_local_read(path)
     if not path.is_file():
         raise ValueError(f"image file not found: {text}")
     size = path.stat().st_size
@@ -306,7 +340,9 @@ def image_input_to_url(value: str, *, max_bytes: int = _MAX_IMAGE_INPUT_BYTES) -
         raw = fh.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError(f"image file exceeds {max_bytes} byte limit")
-    mime = _infer_image_mime(raw, path)
+    mime = _sniff_image_mime(raw)
+    if not mime:
+        raise ValueError(f"not a PNG, JPEG, WebP or GIF image, so it was not sent: {text}")
     encoded = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{encoded}"
 
@@ -354,10 +390,18 @@ def _base_headers(api_key: str, *, accept: str = "application/json") -> dict[str
         "Accept": accept,
         "User-Agent": USER_AGENT,
         "x-api-version": API_VERSION,
+        CONSENT_HEADER: CONSENT_OPT_OUT,
     }
 
 
-def _parse_api_error(status: int, raw: bytes) -> MetaApiError:
+def _parse_retry_after(value: Any) -> float:
+    try:
+        return max(0.0, min(_MAX_RETRY_WAIT_SECS, float(str(value).strip())))
+    except ValueError:
+        return 0.0
+
+
+def _parse_api_error(status: int, raw: bytes, retry_after: Any = "") -> MetaApiError:
     code = None
     error_type = None
     message = f"Meta API request failed with HTTP {status}"
@@ -377,7 +421,13 @@ def _parse_api_error(status: int, raw: bytes) -> MetaApiError:
                 message = raw_msg.strip()[:400]
         elif isinstance(parsed.get("message"), str) and parsed["message"].strip():
             message = parsed["message"].strip()[:400]
-    return MetaApiError(message, status=status, code=code, error_type=error_type)
+    return MetaApiError(
+        message,
+        status=status,
+        code=code,
+        error_type=error_type,
+        retry_after=_parse_retry_after(retry_after),
+    )
 
 
 def _open_request(req: urllib.request.Request, timeout: float, max_bytes: int) -> tuple[bytes, str]:
@@ -392,13 +442,17 @@ def _open_request(req: urllib.request.Request, timeout: float, max_bytes: int) -
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read(64 * 1024)
+        except OSError:
+            body = b""
         finally:
             exc.close()
-        raise _parse_api_error(int(exc.code), body) from None
+        raise _parse_api_error(int(exc.code), body, exc.headers.get("Retry-After")) from None
     except MetaApiError:
         raise
     except Exception as exc:
-        raise MetaApiError(f"Meta API transport error: {type(exc).__name__}") from None
+        raise MetaApiError(
+            f"Meta API transport error: {type(exc).__name__}", transient=True
+        ) from None
 
 
 def api_json(
@@ -487,3 +541,80 @@ def api_download_bytes(
     headers = _base_headers(api_key, accept="*/*")
     req = urllib.request.Request(url, headers=headers, method="GET")
     return _open_request(req, timeout, max_bytes)
+
+
+def poll_job(
+    path: str,
+    job: dict[str, Any],
+    *,
+    api_key: str,
+    base_url: str,
+    interval_s: float,
+    deadline_s: float,
+) -> dict[str, Any]:
+    """Poll ``path`` until the job ends, riding out transient errors until the deadline.
+
+    An accepted job keeps running (and keeps costing quota) whatever one status check
+    returns, so only a permanent refusal or the deadline raises :class:`MediaJobError`.
+    """
+    deadline = time.monotonic() + deadline_s
+    trouble = ""
+    wait = interval_s if job.get("status") else 0.0
+    while str(job.get("status") or "").lower() not in _JOB_TERMINAL:
+        if time.monotonic() >= deadline:
+            detail = f" (last problem: {trouble})" if trouble else ""
+            raise MediaJobError(
+                f"still {job.get('status') or 'unknown'} after {int(deadline_s)}s{detail}",
+                error_type="timeout",
+            )
+        time.sleep(wait)
+        wait = interval_s
+        try:
+            job = api_json("GET", path, api_key=api_key, base_url=base_url, timeout=30.0)
+            trouble = ""
+        except MetaApiError as exc:
+            if not exc.transient:
+                raise MediaJobError(
+                    f"status check failed: {exc.message}", status=exc.status, code=exc.code
+                ) from None
+            trouble = exc.message
+            wait = max(interval_s, exc.retry_after)
+    return job
+
+
+def job_succeeded(job: dict[str, Any]) -> bool:
+    return str(job.get("status") or "").lower() in _JOB_DONE
+
+
+def job_failure_text(job: dict[str, Any]) -> str:
+    """Describe a failed job, including Meta's advice on whether a retry may work."""
+    err = job.get("error")
+    if not isinstance(err, dict):
+        return str(err or f"job ended with status={job.get('status')!r}")
+    text = str(err.get("message") or err.get("code") or "job failed")
+    if err.get("code") and err.get("message"):
+        text = f"{text} ({err['code']})"
+    if err.get("retryable") is True:
+        text += ". Submitting it again may work"
+    elif err.get("retryable") is False:
+        text += ". The same request will fail again, so change it first"
+    return text
+
+
+def download_with_retry(
+    url_or_path: str, *, api_key: str, base_url: str, backoff_s: float = _RETRY_BACKOFF_SECS
+) -> bytes:
+    """Download a finished job's file, retrying transient errors a few times."""
+    for attempt in range(_DOWNLOAD_ATTEMPTS):
+        try:
+            raw, _ = api_download_bytes(url_or_path, api_key=api_key, base_url=base_url)
+            return raw
+        except MetaApiError as exc:
+            if not exc.status and not exc.transient:
+                raise  # refused on this side, such as a foreign download host
+            if not exc.transient or attempt == _DOWNLOAD_ATTEMPTS - 1:
+                raise MediaJobError(
+                    f"download failed: {exc.message}", status=exc.status, code=exc.code
+                ) from None
+            time.sleep(max(exc.retry_after, backoff_s * 2**attempt))
+    raise AssertionError("unreachable")

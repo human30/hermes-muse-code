@@ -26,10 +26,12 @@ if __package__:
         ASSETGEN_3D_SCHEMA,
         REALTIME_VOICE_PROBE_SCHEMA,
         SAM_SEGMENT_SCHEMA,
+        VIDEO_FETCH_SCHEMA,
         check_muse_code_available,
         handle_assetgen_3d,
         handle_realtime_voice_probe,
         handle_sam_segment,
+        handle_video_fetch,
     )
 else:
     from media_providers import (
@@ -44,10 +46,12 @@ else:
         ASSETGEN_3D_SCHEMA,
         REALTIME_VOICE_PROBE_SCHEMA,
         SAM_SEGMENT_SCHEMA,
+        VIDEO_FETCH_SCHEMA,
         check_muse_code_available,
         handle_assetgen_3d,
         handle_realtime_voice_probe,
         handle_sam_segment,
+        handle_video_fetch,
     )
 
 
@@ -69,6 +73,7 @@ def register(ctx) -> None:
         for name, schema, handler in (
             ("muse_assetgen_3d", ASSETGEN_3D_SCHEMA, handle_assetgen_3d),
             ("muse_sam_segment", SAM_SEGMENT_SCHEMA, handle_sam_segment),
+            ("muse_video_fetch", VIDEO_FETCH_SCHEMA, handle_video_fetch),
             (
                 "muse_realtime_voice_probe",
                 REALTIME_VOICE_PROBE_SCHEMA,

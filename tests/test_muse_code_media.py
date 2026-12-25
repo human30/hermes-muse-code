@@ -283,6 +283,7 @@ def test_transcription_wav_ogg_and_error_envelope(tmp_path, monkeypatch):
 
         ogg = tmp_path / "sample.ogg"
         ogg.write_bytes(b"OggS\x00\x02fake")
+        monkeypatch.setattr(providers.shutil, "which", lambda name: None)
         res_ogg = stt.transcribe(str(ogg))
         assert res_ogg["success"] is True
         assert b'"audioEncoding": "OGG_OPUS"' in captured[1]
@@ -505,6 +506,7 @@ def test_register_is_probe_safe_and_matches_manifest_tools(monkeypatch):
     assert recorded["tools"] == [
         "muse_assetgen_3d",
         "muse_sam_segment",
+        "muse_video_fetch",
         "muse_realtime_voice_probe",
     ]
     manifest = (MEDIA_DIR / "plugin.yaml").read_text(encoding="utf-8")
@@ -517,3 +519,341 @@ def test_register_is_probe_safe_and_matches_manifest_tools(monkeypatch):
     if providers._HAS_TRANSCRIPTION:
         assert recorded["stt"] == ["muse-code"]
     assert os.environ.get("MUSE_CODE_SUB_TOKEN") is None
+
+
+PRIVATE_KEY = b"-----BEGIN OPENSSH PRIVATE KEY-----\nc3ludGhldGlj\n-----END OPENSSH PRIVATE KEY-----\n"
+
+
+class _ScriptedApi:
+    """Answer each path from its own list; the last answer repeats."""
+
+    def __init__(self, **scripts):
+        self.scripts = {key: list(value) for key, value in scripts.items()}
+        self.server = _FakeMetaServer(self._respond)
+        self.requests = self.server.requests
+        self.base_url = self.server.base_url
+
+    def _respond(self, record, handler):
+        path = record["path"].removeprefix("/v1/")
+        if record["method"] == "POST":
+            key = "submit"
+        else:
+            key = "content" if path.endswith("/content") else "status"
+        script = self.scripts[key]
+        answer = script.pop(0) if len(script) > 1 else script[0]
+        if isinstance(answer, bytes):
+            _send_bytes(handler, answer)
+        elif isinstance(answer, int):
+            _send_json(handler, {"error": {"message": f"upstream {answer}"}}, status=answer)
+        else:
+            _send_json(handler, answer)
+
+    def sent(self, method="POST"):
+        return [r for r in self.requests if r["method"] == method]
+
+
+@pytest.fixture
+def scripted():
+    apis = []
+
+    def start(**scripts):
+        apis.append(_ScriptedApi(**scripts))
+        return apis[-1]
+
+    yield start
+    for api in apis:
+        api.server.close()
+
+
+def _video_provider(providers, api):
+    vid = providers.MuseCodeVideoGenProvider()
+    vid._base_url = api.base_url
+    vid._poll_interval_s = 0.01
+    vid._download_backoff_s = 0.01
+    return vid
+
+
+QUEUED = {"id": "vid_1", "status": "queued"}
+DONE = {"id": "vid_1", "status": "completed"}
+
+
+def test_every_media_request_opts_out_of_training(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, tools = _load_media_pkg(monkeypatch, "_test_media_consent")
+    png = str(_tiny_png_file(tmp_path / "a.png"))
+    b64 = base64.b64encode(b"RIFF\x04\x00\x00\x00WEBP").decode("ascii")
+    api = scripted(
+        submit=[{**QUEUED, "transcript": "hi", "data": [{"b64_json": b64}]}],
+        status=[{**DONE, "result": {"objects": [{"artifacts": [{"download_url": "/a/content"}]}]}}],
+        content=[b"bytes"],
+    )
+    for cls in (providers.MuseCodeImageGenProvider, providers.MuseCodeTranscriptionProvider):
+        monkeypatch.setattr(cls, "_base_url", api.base_url)
+    monkeypatch.setattr(tools, "_BASE_URL", api.base_url)
+    monkeypatch.setattr(tools, "_POLL_INTERVAL_SECS", 0.01)
+
+    image = providers.MuseCodeImageGenProvider()
+    assert image.generate("dot")["success"] is True
+    assert image.generate("dot", image_url=png)["success"] is True
+    assert _video_provider(providers, api).generate("orbit")["success"] is True
+    wav = str(_tiny_wav_file(tmp_path / "a.wav"))
+    assert providers.MuseCodeTranscriptionProvider().transcribe(wav)["success"] is True
+    assert json.loads(tools.handle_assetgen_3d({"image_path": png}))["success"] is True
+    assert json.loads(tools.handle_sam_segment({"prompt": "x", "image_url": png}))["success"] is True
+
+    assert {r["path"] for r in api.sent()} == {
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/videos",
+        "/v1/asr/transcribe",
+        "/v1/3d/generation",
+        "/v1/responses",
+    }
+    assert {r["headers"].get("x-tbh-contributor-mode") for r in api.requests} == {"0"}
+
+
+def test_secrets_are_never_sent_as_images_or_audio(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, tools = _load_media_pkg(monkeypatch, "_test_media_secrets")
+    api = scripted(submit=[{}])
+    for cls in (
+        providers.MuseCodeImageGenProvider,
+        providers.MuseCodeVideoGenProvider,
+        providers.MuseCodeTranscriptionProvider,
+    ):
+        monkeypatch.setattr(cls, "_base_url", api.base_url)
+    monkeypatch.setattr(tools, "_BASE_URL", api.base_url)
+    monkeypatch.setattr(providers.shutil, "which", lambda name: None)
+
+    for name in ("id_ed25519", "photo.png", "voice.wav", "voice.ogg"):
+        secret = tmp_path / name
+        secret.write_bytes(PRIVATE_KEY)
+        path = str(secret)
+        image = providers.MuseCodeImageGenProvider().generate("x", image_url=path)
+        video = providers.MuseCodeVideoGenProvider().generate("x", reference_image_urls=[path])
+        speech = providers.MuseCodeTranscriptionProvider().transcribe(path)
+        mesh = json.loads(tools.handle_assetgen_3d({"image_path": path}))
+        sam = json.loads(tools.handle_sam_segment({"prompt": "x", "image_url": path}))
+        assert not any(r["success"] for r in (image, video, speech, mesh, sam))
+        assert "not sent" in image["error"]
+    assert api.requests == []
+
+
+def test_hermes_file_guards_are_honored(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, tools = _load_media_pkg(monkeypatch, "_test_media_guard")
+    safety = types.ModuleType("agent.file_safety")
+
+    def refuse_read(path):
+        raise ValueError(f"read denied: {path}")
+
+    safety.raise_if_read_blocked = refuse_read
+    safety.get_write_denied_error = lambda path: "write denied" if "protected" in path else None
+    safety.is_write_denied = lambda path: False
+    monkeypatch.setitem(sys.modules, "agent.file_safety", safety)
+    api = scripted(submit=[{}])
+    monkeypatch.setattr(tools, "_BASE_URL", api.base_url)
+    monkeypatch.setattr(providers.MuseCodeTranscriptionProvider, "_base_url", api.base_url)
+
+    png = str(_tiny_png_file(tmp_path / "a.png"))
+    blocked = json.loads(tools.handle_assetgen_3d({"image_path": png}))
+    assert "read denied" in blocked["error"]
+    wav = str(_tiny_wav_file(tmp_path / "a.wav"))
+    assert "read denied" in providers.MuseCodeTranscriptionProvider().transcribe(wav)["error"]
+    # The destination is checked before a job costs quota.
+    out = {"image_path": "https://example.com/a.png", "output_path": str(tmp_path / "protected")}
+    assert "write denied" in json.loads(tools.handle_assetgen_3d(out))["error"]
+    assert api.requests == []
+
+
+def test_3d_output_always_gets_a_mesh_extension(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, _, tools = _load_media_pkg(monkeypatch, "_test_media_3d_path")
+    assert tools._artifact_path(Path("/x/car.glb"), "glb", None) == Path("/x/car.glb")
+    assert tools._artifact_path(Path("/x/car.v2"), "glb", None) == Path("/x/car.v2.glb")
+    assert tools._artifact_path(Path("/x/car.glb"), "glb", 1) == Path("/x/car_1.glb")
+
+    done = {**DONE, "result": {"objects": [{"artifacts": [{"download_url": "/a/content"}]}]}}
+    api = scripted(submit=[QUEUED], status=[done], content=[b"mesh"])
+    monkeypatch.setattr(tools, "_BASE_URL", api.base_url)
+    monkeypatch.setattr(tools, "_POLL_INTERVAL_SECS", 0.01)
+    keys = tmp_path / "authorized_keys"
+    keys.write_text("ssh-ed25519 mine\n")
+    args = {"image_path": "https://example.com/a.png", "output_path": str(keys)}
+    result = json.loads(tools.handle_assetgen_3d(args))
+    assert result["files"][0]["path"] == str(tmp_path / "authorized_keys.glb")
+    assert keys.read_text() == "ssh-ed25519 mine\n"
+
+
+def test_video_request_uses_the_documented_fields(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_fields")
+    api = scripted(submit=[QUEUED], status=[DONE], content=[b"mp4"])
+    vid = _video_provider(providers, api)
+    caps = vid.capabilities()
+    assert caps["aspect_ratios"] == ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"]
+    assert caps["resolutions"] == ["720p"]
+    assert caps["max_reference_images"] == 20
+
+    first, ref = "https://example.com/first.png", "https://example.com/ref.png"
+    result = vid.generate(
+        "she waves",
+        image_url=first,
+        reference_image_urls=[ref, first],
+        aspect_ratio="9:16",
+        resolution="1080p",
+        duration=6,
+    )
+    assert json.loads(api.sent()[0]["body"]) == {
+        "model": "muse-video-2.0",
+        "prompt": "Open on @Image1. she waves",
+        "duration": 6,
+        "ratio": "9:16",
+        "resolution": "720p",
+        "reference_images": [{"image_url": first}, {"image_url": ref}],
+    }
+    assert (result["resolution"], result["aspect_ratio"]) == ("720p", "9:16")
+
+    vid.generate("@Image1 turns into @Image2", image_url=first, reference_image_urls=[ref])
+    assert json.loads(api.sent()[1]["body"])["prompt"] == "@Image1 turns into @Image2"
+    vid.generate("a map", reference_image_urls=[ref])
+    assert json.loads(api.sent()[2]["body"])["prompt"] == "a map"
+    too_many = vid.generate("x", reference_image_urls=[f"https://example.com/{i}" for i in range(21)])
+    assert too_many["error_type"] == "invalid_request"
+    assert len(api.sent()) == 3
+
+
+def test_video_survives_transient_errors(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_retry")
+    api = scripted(submit=[QUEUED], status=[502, 429, QUEUED, DONE], content=[503, b"mp4"])
+    result = _video_provider(providers, api).generate("orbit")
+    assert result["success"] is True
+    assert Path(result["video"]).read_bytes() == b"mp4"
+    assert len(api.sent()) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "content", "error_type"),
+    [([502], [b""], "timeout"), ([403], [b""], "download_failed"), ([DONE], [500], "download_failed")],
+    ids=["never-finishes", "check-refused", "download-fails"],
+)
+def test_lost_video_can_be_fetched_by_its_job_id(
+    tmp_path, monkeypatch, scripted, status, content, error_type
+):
+    _write_cache(tmp_path)
+    _, _, providers, tools = _load_media_pkg(monkeypatch, "_test_media_vid_lost")
+    api = scripted(submit=[QUEUED], status=status, content=content)
+    vid = _video_provider(providers, api)
+    vid._poll_deadline_s = 0.05
+    result = vid.generate("orbit")
+    assert result["error_type"] == error_type
+    assert result["job_id"] == "vid_1"
+    assert "do not submit it again" in result["error"]
+    assert "muse_video_fetch" in result["error"]
+
+    later = scripted(status=[DONE], content=[b"mp4"])
+    monkeypatch.setattr(tools, "_BASE_URL", later.base_url)
+    fetched = json.loads(tools.handle_video_fetch({"job_id": "vid_1"}))
+    assert Path(fetched["video"]).read_bytes() == b"mp4"
+    assert later.sent() == []
+    assert json.loads(tools.handle_video_fetch({}))["success"] is False
+
+
+def test_failed_video_reports_metas_advice(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_vid_failed")
+    error = {"code": "service_overloaded", "message": "Busy", "retryable": True}
+    api = scripted(submit=[QUEUED], status=[{"status": "failed", "error": error}])
+    result = _video_provider(providers, api).generate("orbit")
+    assert result["error_type"] == "job_failed"
+    assert result["error"] == "Busy (service_overloaded). Submitting it again may work"
+
+
+def test_3d_job_is_resumed_instead_of_resubmitted(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, auth, _, tools = _load_media_pkg(monkeypatch, "_test_media_3d_resume")
+    done = {**DONE, "result": {"objects": [{"artifacts": [{"download_url": "/a/content"}]}]}}
+    api = scripted(submit=[QUEUED], status=[401], content=[b"mesh"])
+    monkeypatch.setattr(tools, "_BASE_URL", api.base_url)
+    monkeypatch.setattr(tools, "_POLL_INTERVAL_SECS", 0.01)
+    lost = json.loads(tools.handle_assetgen_3d({"image_path": "https://example.com/a.png"}))
+    assert lost["job_id"] == "vid_1" and "job_id='vid_1'" in lost["error"]
+
+    api.scripts["status"] = [503, done]
+    resumed = json.loads(tools.handle_assetgen_3d({"job_id": "vid_1"}))
+    assert resumed["success"] is True
+    assert len(api.sent()) == 1
+
+
+def test_image_edit_sends_the_requested_size(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_edit_size")
+    b64 = base64.b64encode(b"RIFF\x04\x00\x00\x00WEBP").decode("ascii")
+    api = scripted(submit=[{"data": [{"b64_json": b64}]}])
+    image = providers.MuseCodeImageGenProvider()
+    image._base_url = api.base_url
+    image.generate("x", aspect_ratio="portrait", image_url="https://example.com/a.png")
+    assert json.loads(api.sent()[0]["body"])["size"] == "1024x1536"
+
+
+def _write_wav(path, rate=16000, channels=1, width=2, secs=0.1):
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(width)
+        wf.setframerate(rate)
+        wf.writeframes(b"\x00" * int(rate * secs) * channels * width)
+    return path
+
+
+def test_transcription_converts_to_the_documented_format(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_stt_convert")
+    api = scripted(submit=[{"transcript": "hi"}])
+    stt = providers.MuseCodeTranscriptionProvider()
+    stt._base_url = api.base_url
+    converted = []
+
+    def fake_ffmpeg(command, **kwargs):
+        converted.append(Path(command[command.index("-i") + 1]).name)
+        _write_wav(command[-1], rate=24000)
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(providers.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(providers.subprocess, "run", fake_ffmpeg)
+    assert stt.transcribe(str(_write_wav(tmp_path / "ok.wav", rate=24000)))["success"] is True
+    assert converted == []
+    _write_wav(tmp_path / "stereo.wav", channels=2)
+    _write_wav(tmp_path / "cd.wav", rate=44100)
+    _write_wav(tmp_path / "eight.wav", width=1)
+    (tmp_path / "note.ogg").write_bytes(b"OggS\x00\x02fake")
+    for name in ("stereo.wav", "cd.wav", "eight.wav", "note.ogg"):
+        assert stt.transcribe(str(tmp_path / name))["success"] is True
+        assert b'"audioEncoding": "WAV"' in api.sent()[-1]["body"]
+    assert converted == ["stereo.wav", "cd.wav", "eight.wav", "note.ogg"]
+
+    monkeypatch.setattr(providers.shutil, "which", lambda name: None)
+    assert "install ffmpeg" in stt.transcribe(str(tmp_path / "cd.wav"))["error"]
+    before = len(api.sent())
+    long_clip = stt.transcribe(str(_write_wav(tmp_path / "long.wav", secs=601)))
+    assert "10 minutes" in long_clip["error"]
+    assert len(api.sent()) == before
+
+
+def test_transcription_passes_the_language(tmp_path, monkeypatch, scripted):
+    _write_cache(tmp_path)
+    _, _, providers, _ = _load_media_pkg(monkeypatch, "_test_media_stt_lang")
+    names = providers._language_names
+    assert names("ko") == ["Korean"]
+    assert names("zh-CN") == names("Chinese") == ["Mandarin Chinese"]
+    assert names("korean, en_US, ko") == ["Korean", "English"]
+    assert names(None) == names("auto") == names("xx") == []
+
+    api = scripted(submit=[{"transcript": "hi"}])
+    stt = providers.MuseCodeTranscriptionProvider()
+    stt._base_url = api.base_url
+    wav = str(_tiny_wav_file(tmp_path / "a.wav"))
+    stt.transcribe(wav, language="ko")
+    assert b'"languageBias": ["Korean"]' in api.sent()[0]["body"]
+    stt.transcribe(wav)
+    assert b"languageBias" not in api.sent()[1]["body"]
