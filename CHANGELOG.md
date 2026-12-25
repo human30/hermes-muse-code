@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `muse-code-media` edits and continues video clips and takes reference audio through the
+  `reference_video_urls`, `video_url` and `reference_audio_urls` inputs of `video_generate`. Local
+  clips are converted with `ffmpeg` to a size and frame rate Meta takes, and their uploads are
+  deleted when the job ends.
+- The aspect ratio of a video follows its start image or clip when none is given.
+- `muse_video_fetch` without a `job_id` lists the latest video jobs.
+- Muse transcription cuts recordings over 10 minutes at a pause and joins the results, names the
+  speakers in `DIARIZATION` mode, and passes `stt.muse-code.keywords` and `stt.prompt` terms.
+- `image_gen.muse-code.output_format` and `reasoning_strength`.
+
 ### Security
 
 - `muse-code-media` sends `X-Tbh-Contributor-Mode: 0` with every request. Image, video, speech, 3D
@@ -35,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carry the job id, and the new `muse_video_fetch` tool and the `job_id` argument of
   `muse_assetgen_3d` fetch the result without a second job.
 - Muse transcription passes the language as `languageBias`, converts audio to the documented WAV
-  format when `ffmpeg` is installed, and reports recordings over 10 minutes before sending them.
+  format when `ffmpeg` is installed.
 - Muse image edits send the requested size.
 - Filtered `muse-video-*` non-chat models out of live `fetch_models()` discovery.
 - Resolved the default Hermes home per platform (including Windows `%LOCALAPPDATA%\hermes` and

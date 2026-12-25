@@ -55,7 +55,7 @@ hermes plugins install --force --enable https://github.com/human30/hermes-muse-c
 | Speech-to-text | `muse-voice-transcribe-1.0` | `stt` provider `muse-code` |
 | 3D mesh generation | `assetgen-nano-1.0` | Tool `muse_assetgen_3d` |
 | Segmentation (currently PAYG-only) | `sam-3.1` | Tool `muse_sam_segment` |
-| Fetch a submitted video | any video job | Tool `muse_video_fetch` |
+| List and fetch submitted videos | any video job | Tool `muse_video_fetch` |
 | Realtime voice & ASR WS probe | `muse-realtime-voice-1.0`, `muse-voice-transcribe-1.0` | Tool `muse_realtime_voice_probe` |
 
 `muse_sam_segment` returns a structured `subscription_unsupported` error when Meta restricts
@@ -69,12 +69,35 @@ hermes plugins install --force --enable https://github.com/human30/hermes-muse-c
   carries the job id, which `muse_video_fetch` or `muse_assetgen_3d` can fetch later. Meta keeps
   finished videos for 30 days.
 - **Video:** 720p, 4 to 30 seconds, always with sound, up to 20 images. Name them `@Image1`,
-  `@Image2` and so on in the prompt.
-- **Speech-to-text:** Meta takes mono 16-bit WAV at 16 or 24 kHz, up to 10 minutes. Install
-  `ffmpeg` to use other formats, including voice notes. `stt.muse-code.language` or `stt.language`
-  sets a language hint.
-- **Provider choice:** when no image or video provider is selected, Hermes picks the only one that
-  is available, which can be `muse-code`. Choose one in `hermes tools` to avoid that.
+  `@Image2` and so on in the prompt. Without an aspect ratio, the start image or clip sets it.
+- **Editing and continuing clips** (Hermes 1.1.0 or later): ask for a change to a clip ("make the
+  jacket red"), for the next shot after a clip, or for a video that uses a voice or music from up
+  to five audio files. A continuation contains only the new part. Local clips need `ffmpeg`,
+  because Meta takes only its own frame sizes at 24 frames per second. They are cropped to the
+  nearest one, uploaded for the job and deleted from Meta's file storage when it ends, or after
+  one day at the latest. Continuing a video that Muse made uploads nothing.
+- **Speech-to-text:** Meta takes mono 16-bit WAV at 16 or 24 kHz. Install `ffmpeg` to use other
+  formats, including voice notes. Recordings over 10 minutes are cut at a pause and sent as
+  several requests, up to about 3.9 hours.
+
+The optional settings of the media providers go in `config.yaml`:
+
+```yaml
+stt:
+  provider: muse-code
+  muse-code:
+    language: ko               # a hint; also a list, such as [ko, en]
+    keywords: [Hermes, eSIM]   # names and terms to listen for
+    mode: DIARIZATION          # label who speaks: "A: ..." and "B: ..."
+image_gen:
+  provider: muse-code
+  muse-code:
+    output_format: png         # png, jpeg or webp (default)
+    reasoning_strength: low    # low or high (default)
+```
+
+**Provider choice:** when no image or video provider is selected, Hermes picks the only one that
+is available, which can be `muse-code`. Choose one in `hermes tools` to avoid that.
 
 ## Requirements
 

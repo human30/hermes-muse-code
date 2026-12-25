@@ -163,17 +163,17 @@ VIDEO_FETCH_SCHEMA: dict[str, Any] = {
     "name": "muse_video_fetch",
     "description": (
         "Download a Muse video whose job was already submitted, for example after video_generate "
-        "timed out or lost its connection. Costs no quota; Meta keeps videos for 30 days."
+        "timed out or lost its connection. Without job_id, list the latest jobs. Costs no quota; "
+        "Meta keeps videos for 30 days."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "job_id": {
                 "type": "string",
-                "description": "Job id from the video_generate result or error.",
+                "description": "Job id from the video_generate result or error, or from the list.",
             },
         },
-        "required": ["job_id"],
     },
 }
 
@@ -379,6 +379,10 @@ def handle_video_fetch(args: dict[str, Any], **_kw: Any) -> str:
     try:
         provider = MuseCodeVideoGenProvider()
         provider._base_url = _BASE_URL
+        if not job_id:
+            return json.dumps(
+                {"success": True, "jobs": provider.recent_jobs()}, ensure_ascii=False
+            )
         return json.dumps(
             {"success": True, "job_id": job_id, "video": provider.fetch_job(job_id)}
         )
