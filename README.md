@@ -153,8 +153,8 @@ Reading the quota never starts a model turn. It comes from two places:
   that number; it sends no request of its own.
 - **The official Muse Code CLI**, if it is installed (1.4.13 or newer) and signed in to the same
   Meta account. When a picker opens and the last number is older than two minutes, the plugin runs
-  Meta's read-only `muse usage --json`. An older CLI, or one signed in to another account, is
-  never asked.
+  Meta's read-only `muse usage --json` only when the CLI lists that exact command in its help.
+  An older CLI, or one signed in to another account, is never asked.
 
 Only a number from the last 15 minutes is shown as the current quota. After that the picker shows
 none, and `/usage` gives the last one with its date. Without the CLI this means that the quota

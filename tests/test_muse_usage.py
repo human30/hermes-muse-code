@@ -294,8 +294,9 @@ ACCOUNT = ("a@example.com", "42")
 
 
 @posix_only
-def test_cli_of_the_same_account_is_asked_once(cli, tmp_path):
-    cli.install(output=json.dumps(cli_payload()))
+@pytest.mark.parametrize("help_text", [HELP, "Commands:\r\n  muse login  Sign in\r\n  muse usage\r\n"])
+def test_cli_of_the_same_account_is_asked_once(cli, tmp_path, help_text):
+    cli.install(help_text=help_text, output=json.dumps(cli_payload()))
     cli.login()
     path = tmp_path / "usage.json"
     first = muse_usage.read(path, KEY, ACCOUNT)
@@ -306,8 +307,14 @@ def test_cli_of_the_same_account_is_asked_once(cli, tmp_path):
 
 
 @posix_only
-def test_old_cli_is_never_given_the_word_as_a_prompt(cli):
-    cli.install(help_text=OLD_HELP, output=json.dumps(cli_payload()))
+@pytest.mark.parametrize("help_text", [
+    OLD_HELP,
+    "Commands:\n  usage-report  Show reports\n",
+    "Commands:\n  muse usage-stats  Show stats\n",
+    "Commands:\n  login  Show account and\n         usage information\n",
+])
+def test_old_cli_is_never_given_the_word_as_a_prompt(cli, help_text):
+    cli.install(help_text=help_text, output=json.dumps(cli_payload()))
     cli.login()
     assert muse_usage.read(None, KEY, ACCOUNT) is None
     assert [line.split()[0] for line in cli.calls()] == ["--help"]
