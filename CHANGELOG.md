@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `muse-code-media` sends `X-Tbh-Contributor-Mode: 0` with every request. Image, video, speech, 3D
+  and voice probe requests did not carry it, so Meta could apply the subscription's Contributor
+  default to them.
+- `muse-code-media` refuses to send a file that is not an image as one, honors the read and write
+  guards of Hermes, and always gives a 3D result the extension of its format. A tricked path could
+  send `.env`, `auth.json` or an SSH key, or overwrite `~/.ssh/authorized_keys`.
 - Enforced per-request `X-Tbh-Contributor-Mode` consent on supported inference POSTs (including in
   passthrough mode) and blocked inference when the consent adapter cannot bind (`ADAPTER_VERSION = 5`).
 - Hardened adapter request-target parsing and HTTP framing against scheme-relative (`//`) path
@@ -23,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `muse-code-media` video requests use the documented fields (`ratio`, `reference_images`) and
+  offer only what the API takes: six aspect ratios, 720p and up to 20 images.
+- A video or 3D job survives transient errors while it is polled and downloaded. Errors that remain
+  carry the job id, and the new `muse_video_fetch` tool and the `job_id` argument of
+  `muse_assetgen_3d` fetch the result without a second job.
+- Muse transcription passes the language as `languageBias`, converts audio to the documented WAV
+  format when `ffmpeg` is installed, and reports recordings over 10 minutes before sending them.
+- Muse image edits send the requested size.
 - Filtered `muse-video-*` non-chat models out of live `fetch_models()` discovery.
 - Resolved the default Hermes home per platform (including Windows `%LOCALAPPDATA%\hermes` and
   `HERMES_DATA_DIR_SUFFIX`) in fallback and standalone login paths.

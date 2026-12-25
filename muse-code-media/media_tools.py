@@ -4,6 +4,7 @@ Includes:
 - ``muse_assetgen_3d``: Meta 3D AssetGen (``assetgen-nano-1.0`` / ``assetgen-pro``)
 - ``muse_sam_segment``: SAM 3.1 (``sam-3.1`` via ``/v1/responses``; returns structured
   ``subscription_unsupported`` error when Meta restricts it to PAYG)
+- ``muse_video_fetch``: download of a video job that was already submitted
 - ``muse_realtime_voice_probe``: RFC 6455 WebSocket handshake probe for
   ``muse-realtime-voice-1.0`` and ``muse-voice-transcribe-1.0``
 """
@@ -18,7 +19,6 @@ import re
 import socket
 import ssl
 import struct
-import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -26,32 +26,48 @@ from typing import Any
 if __package__:
     from .auth_cache import (
         API_VERSION,
+        CONSENT_HEADER,
+        CONSENT_OPT_OUT,
         DEFAULT_BASE_URL,
         DEFAULT_WS_ORIGIN,
         USER_AGENT,
+        MediaJobError,
         MetaApiError,
-        api_download_bytes,
         api_json,
+        download_with_retry,
         generated_cache_dir,
+        guard_local_write,
         image_input_to_url,
+        job_failure_text,
+        job_succeeded,
+        poll_job,
         resolve_api_key,
     )
+    from .media_providers import MuseCodeVideoGenProvider
 else:
     from auth_cache import (
         API_VERSION,
+        CONSENT_HEADER,
+        CONSENT_OPT_OUT,
         DEFAULT_BASE_URL,
         DEFAULT_WS_ORIGIN,
         USER_AGENT,
+        MediaJobError,
         MetaApiError,
-        api_download_bytes,
         api_json,
+        download_with_retry,
         generated_cache_dir,
+        guard_local_write,
         image_input_to_url,
+        job_failure_text,
+        job_succeeded,
+        poll_job,
         resolve_api_key,
     )
+    from media_providers import MuseCodeVideoGenProvider
 
 _POLL_INTERVAL_SECS = 3.0
-_TERMINAL_3D = frozenset({"completed", "succeeded", "failed", "error", "cancelled", "canceled"})
+_DOWNLOAD_BACKOFF_SECS = 2.0
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WS_FRAME_BYTES = 64 * 1024
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -76,7 +92,17 @@ ASSETGEN_3D_SCHEMA: dict[str, Any] = {
         "properties": {
             "image_path": {
                 "type": "string",
-                "description": "Local image path, data:image/... URL, or https:// image URL.",
+                "description": (
+                    "Local image path, data:image/... URL, or https:// image URL. "
+                    "Required unless job_id is given."
+                ),
+            },
+            "job_id": {
+                "type": "string",
+                "description": (
+                    "Fetch the files of a job that was already submitted, for example after a "
+                    "timeout, instead of starting a new one."
+                ),
             },
             "model": {
                 "type": "string",
@@ -93,14 +119,16 @@ ASSETGEN_3D_SCHEMA: dict[str, Any] = {
             },
             "output_path": {
                 "type": "string",
-                "description": "Optional file path for saving a single downloaded artifact.",
+                "description": (
+                    "Optional file path for the result. The format's extension is added when "
+                    "it is missing."
+                ),
             },
             "timeout_seconds": {
                 "type": "integer",
                 "description": "Maximum polling wait in seconds (15..900, default 300).",
             },
         },
-        "required": ["image_path"],
     },
 }
 
@@ -128,6 +156,24 @@ SAM_SEGMENT_SCHEMA: dict[str, Any] = {
             },
         },
         "required": ["prompt", "image_url"],
+    },
+}
+
+VIDEO_FETCH_SCHEMA: dict[str, Any] = {
+    "name": "muse_video_fetch",
+    "description": (
+        "Download a Muse video whose job was already submitted, for example after video_generate "
+        "timed out or lost its connection. Costs no quota; Meta keeps videos for 30 days."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "job_id": {
+                "type": "string",
+                "description": "Job id from the video_generate result or error.",
+            },
+        },
+        "required": ["job_id"],
     },
 }
 
@@ -194,133 +240,93 @@ def handle_assetgen_3d(args: dict[str, Any], **_kw: Any) -> str:
             }
         )
     image_path = str(args.get("image_path") or "").strip()
-    if not image_path:
+    job_id = str(args.get("job_id") or "").strip()
+    if not image_path and not job_id:
         return json.dumps(
             {"success": False, "error_type": "invalid_request", "error": "image_path is required"}
         )
     model = str(args.get("model") or "assetgen-nano-1.0").strip() or "assetgen-nano-1.0"
-    fmt = args.get("format")
-    face_count = args.get("target_face_count")
-    output_path_raw = args.get("output_path")
+    output_path = str(args.get("output_path") or "").strip()
     try:
         timeout_s = max(15, min(900, int(args.get("timeout_seconds", 300))))
     except (TypeError, ValueError):
         timeout_s = 300
 
-    try:
-        image_url = image_input_to_url(image_path)
-        payload: dict[str, Any] = {
-            "model": model,
-            "input": {"image": {"image_url": image_url}},
-        }
-        if fmt is not None:
-            fmt_str = str(fmt).strip().lower()
-            if fmt_str not in _ALLOWED_3D_FORMATS:
-                return json.dumps(
-                    {
-                        "success": False,
-                        "error_type": "invalid_request",
-                        "error": f"Unsupported 3D format: {fmt_str!r}",
-                    }
-                )
-            payload["format"] = fmt_str
-        if face_count is not None:
-            payload["target_face_count"] = int(face_count)
+    def fail(error: str, error_type: str, **extra: Any) -> str:
+        result = {"success": False, "model": model, "error_type": error_type, "error": error}
+        if job_id:
+            result["job_id"] = job_id
+        return json.dumps({**result, **extra})
 
-        job = api_json(
-            "POST",
-            "/3d/generation",
-            payload,
-            api_key=api_key,
-            base_url=_BASE_URL,
-            timeout=60.0,
-        )
-        job_id = str(job.get("id") or "").strip()
+    try:
+        explicit_out = Path(output_path).expanduser() if output_path else None
+        if explicit_out is not None:
+            guard_local_write(explicit_out)  # before the job costs quota
+        job: dict[str, Any] = {}
         if not job_id:
-            return json.dumps(
-                {
-                    "success": False,
-                    "error_type": "api_error",
-                    "error": "Meta 3D response missing job id",
-                }
-            )
-        status = str(job.get("status") or "").lower()
-        deadline = time.monotonic() + timeout_s
-        while status not in _TERMINAL_3D:
-            if time.monotonic() >= deadline:
-                return json.dumps(
-                    {
-                        "success": False,
-                        "job_id": job_id,
-                        "model": model,
-                        "status": status,
-                        "error_type": "timeout",
-                        "error": f"3D job {job_id} timed out after {timeout_s}s",
-                    }
-                )
-            time.sleep(_POLL_INTERVAL_SECS)
+            payload: dict[str, Any] = {
+                "model": model,
+                "input": {"image": {"image_url": image_input_to_url(image_path)}},
+            }
+            if args.get("format") is not None:
+                fmt = str(args["format"]).strip().lower()
+                if fmt not in _ALLOWED_3D_FORMATS:
+                    return fail(f"Unsupported 3D format: {fmt!r}", "invalid_request")
+                payload["format"] = fmt
+            if args.get("target_face_count") is not None:
+                payload["target_face_count"] = int(args["target_face_count"])
             job = api_json(
-                "GET",
-                f"/3d/{job_id}",
+                "POST",
+                "/3d/generation",
+                payload,
                 api_key=api_key,
                 base_url=_BASE_URL,
-                timeout=30.0,
+                timeout=60.0,
             )
-            status = str(job.get("status") or "").lower()
+            job_id = str(job.get("id") or "").strip()
+            if not job_id:
+                return fail("Meta 3D response missing job id", "api_error")
 
-        if status not in ("completed", "succeeded"):
-            return json.dumps(
-                {
-                    "success": False,
-                    "job_id": job_id,
-                    "model": model,
-                    "status": status,
-                    "error_type": "job_failed",
-                    "error": str(job.get("error") or f"3D job ended with status={status!r}"),
-                }
-            )
-
+        job = poll_job(
+            f"/3d/{urllib.parse.quote(job_id, safe='')}",
+            job,
+            api_key=api_key,
+            base_url=_BASE_URL,
+            interval_s=_POLL_INTERVAL_SECS,
+            deadline_s=timeout_s,
+        )
+        status = str(job.get("status") or "").lower()
+        if not job_succeeded(job):
+            return fail(job_failure_text(job), "job_failed", status=status)
         artifacts = _extract_artifacts(job)
         if not artifacts:
-            return json.dumps(
-                {
-                    "success": False,
-                    "job_id": job_id,
-                    "model": model,
-                    "status": status,
-                    "error_type": "empty_response",
-                    "error": "3D job completed with no downloadable artifacts",
-                }
+            return fail(
+                "3D job completed with no downloadable artifacts", "empty_response", status=status
             )
 
-        cache_dir = generated_cache_dir("3d")
-        explicit_out = Path(str(output_path_raw)).expanduser() if output_path_raw else None
         saved: list[dict[str, Any]] = []
         for idx, art in enumerate(artifacts):
-            dl_url = str(art["download_url"])
-            raw, _ = api_download_bytes(dl_url, api_key=api_key, base_url=_BASE_URL, timeout=180.0)
+            raw = download_with_retry(
+                str(art["download_url"]),
+                api_key=api_key,
+                base_url=_BASE_URL,
+                backoff_s=_DOWNLOAD_BACKOFF_SECS,
+            )
             digest = hashlib.sha256(raw).hexdigest()
             expected_sha = str(art.get("sha256") or "").strip().lower()
             if expected_sha and digest != expected_sha:
-                return json.dumps(
-                    {
-                        "success": False,
-                        "job_id": job_id,
-                        "model": model,
-                        "error_type": "checksum_mismatch",
-                        "error": f"SHA-256 mismatch for artifact {art.get('id') or idx}",
-                    }
+                return fail(
+                    f"SHA-256 mismatch for artifact {art.get('id') or idx}", "checksum_mismatch"
                 )
             ext = _safe_stem(str(art.get("format") or "glb").lower(), "glb")
-            if explicit_out is not None and len(artifacts) == 1:
-                dest = explicit_out
-                dest.parent.mkdir(parents=True, exist_ok=True)
-            elif explicit_out is not None:
-                dest = explicit_out.with_name(f"{explicit_out.stem}_{idx}.{ext}")
+            if explicit_out is not None:
+                dest = _artifact_path(explicit_out, ext, idx if len(artifacts) > 1 else None)
+                guard_local_write(dest)
                 dest.parent.mkdir(parents=True, exist_ok=True)
             else:
                 art_name = _safe_stem(str(art.get("id") or f"art_{idx}"), f"art_{idx}")
-                dest = cache_dir / f"{_safe_stem(job_id, '3d')}_{art_name}.{ext}"
+                name = f"{_safe_stem(job_id, '3d')}_{art_name}.{ext}"
+                dest = generated_cache_dir("3d") / name
             dest.write_bytes(raw)
             saved.append(
                 {
@@ -341,18 +347,49 @@ def handle_assetgen_3d(args: dict[str, Any], **_kw: Any) -> str:
                 "files": saved,
             }
         )
+    except MediaJobError as exc:
+        return fail(
+            f"3D job {job_id} {exc.message}. Do not submit it again; call muse_assetgen_3d "
+            f"with job_id={job_id!r} to fetch it",
+            exc.error_type or "download_failed",
+        )
     except MetaApiError as exc:
         err_type = (
             "subscription_unsupported"
             if exc.code == "model_not_available_for_subscription"
             else "api_error"
         )
+        return fail(exc.message, err_type)
+    except Exception as exc:
+        return fail(str(exc), "tool_error")
+
+
+def _artifact_path(base: Path, ext: str, index: int | None) -> Path:
+    """Name a result after ``base``, always with the format's extension.
+
+    The extension also keeps a tricked ``output_path`` from replacing a file that is
+    not a 3D model, such as a shell profile.
+    """
+    name = base.name if base.suffix.lower() != f".{ext}" else base.stem
+    return base.with_name(f"{name}.{ext}" if index is None else f"{name}_{index}.{ext}")
+
+
+def handle_video_fetch(args: dict[str, Any], **_kw: Any) -> str:
+    job_id = str(args.get("job_id") or "").strip()
+    try:
+        provider = MuseCodeVideoGenProvider()
+        provider._base_url = _BASE_URL
         return json.dumps(
-            {"success": False, "model": model, "error_type": err_type, "error": exc.message}
+            {"success": True, "job_id": job_id, "video": provider.fetch_job(job_id)}
         )
     except Exception as exc:
         return json.dumps(
-            {"success": False, "model": model, "error_type": "tool_error", "error": str(exc)}
+            {
+                "success": False,
+                "job_id": job_id,
+                "error_type": getattr(exc, "error_type", None) or "fetch_failed",
+                "error": str(exc),
+            }
         )
 
 
@@ -412,7 +449,6 @@ def handle_sam_segment(args: dict[str, Any], **_kw: Any) -> str:
             api_key=api_key,
             base_url=_BASE_URL,
             timeout=90.0,
-            extra_headers={"X-Tbh-Contributor-Mode": "0"},
         )
         return json.dumps(
             {
@@ -541,7 +577,8 @@ def handle_realtime_voice_probe(args: dict[str, Any], **_kw: Any) -> str:
         f"Sec-WebSocket-Version: 13\r\n"
         f"Authorization: Bearer {api_key}\r\n"
         f"User-Agent: {USER_AGENT}\r\n"
-        f"x-api-version: {API_VERSION}\r\n\r\n"
+        f"x-api-version: {API_VERSION}\r\n"
+        f"{CONSENT_HEADER}: {CONSENT_OPT_OUT}\r\n\r\n"
     ).encode("utf-8")
 
     raw_sock = None

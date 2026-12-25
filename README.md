@@ -55,10 +55,26 @@ hermes plugins install --force --enable https://github.com/human30/hermes-muse-c
 | Speech-to-text | `muse-voice-transcribe-1.0` | `stt` provider `muse-code` |
 | 3D mesh generation | `assetgen-nano-1.0` | Tool `muse_assetgen_3d` |
 | Segmentation (currently PAYG-only) | `sam-3.1` | Tool `muse_sam_segment` |
+| Fetch a submitted video | any video job | Tool `muse_video_fetch` |
 | Realtime voice & ASR WS probe | `muse-realtime-voice-1.0`, `muse-voice-transcribe-1.0` | Tool `muse_realtime_voice_probe` |
 
 `muse_sam_segment` returns a structured `subscription_unsupported` error when Meta restricts
 `sam-3.1` to pay-as-you-go accounts.
+
+- **Privacy:** every media request sends `X-Tbh-Contributor-Mode: 0`, like the chat adapter does
+  for standard models. Only real PNG, JPEG, WebP and GIF files are sent as images, and the file
+  guards of Hermes apply to everything the plugin reads or writes.
+- **Quota:** image, video, speech and 3D requests count against the Muse Code subscription. A video
+  or 3D job is never submitted twice: brief API errors are retried, and an error that remains
+  carries the job id, which `muse_video_fetch` or `muse_assetgen_3d` can fetch later. Meta keeps
+  finished videos for 30 days.
+- **Video:** 720p, 4 to 30 seconds, always with sound, up to 20 images. Name them `@Image1`,
+  `@Image2` and so on in the prompt.
+- **Speech-to-text:** Meta takes mono 16-bit WAV at 16 or 24 kHz, up to 10 minutes. Install
+  `ffmpeg` to use other formats, including voice notes. `stt.muse-code.language` or `stt.language`
+  sets a language hint.
+- **Provider choice:** when no image or video provider is selected, Hermes picks the only one that
+  is available, which can be `muse-code`. Choose one in `hermes tools` to avoid that.
 
 ## Requirements
 
