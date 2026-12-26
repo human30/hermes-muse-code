@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Quota reads now require an exact `usage` command in the CLI help listing; similarly named
+  commands and wrapped descriptions no longer trigger `muse usage --json`.
+
 - `muse-code-media` video requests use the documented fields (`ratio`, `reference_images`) and
   offer only what the API takes: six aspect ratios, 720p and up to 20 images.
 - A video or 3D job survives transient errors while it is polled and downloaded. Errors that remain

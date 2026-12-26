@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 from dataclasses import dataclass
@@ -319,8 +320,12 @@ def _cli_has_usage(binary: str, timeout: float) -> bool:
         text = _run_cli(binary, "--help", timeout=timeout)
         if text is None:
             return False
-        section = re.search(r"^Commands:[ \t]*\r?\n((?:[ \t]+\S.*(?:\r?\n|\Z)|[ \t]*\r?\n)*)", text, re.MULTILINE)
-        _cli_supports[build] = bool(section and re.search(r"^[ \t]+(?:muse[ \t]+)?usage\b", section[1], re.MULTILINE))
+        # Only accept a complete command name in the command column, not a
+        # similarly named command or an indented continuation of its description.
+        text = text.expandtabs().replace("\r\n", "\n")
+        section = re.search(r"^Commands: *\n((?: +\S.*(?:\n|\Z)| *\n)*)", text, re.MULTILINE)
+        commands = textwrap.dedent(section[1]) if section else ""
+        _cli_supports[build] = bool(re.search(r"^(?:muse +)?usage(?: |$)", commands, re.MULTILINE))
     return _cli_supports[build]
 
 
